@@ -743,19 +743,33 @@ mod tests {
         assert!(parse_outline_xml(xml, 5).is_empty());
     }
 
+    fn poppler_tool_available(bin: &str) -> bool {
+        let mut cmd = Command::new(bin);
+        cmd.arg("-v");
+        !matches!(
+            run_command_output(cmd),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
     #[test]
     fn sample_pdf_extracts_nested_outline() {
         let sample = Path::new("samples/iris-demo.pdf");
-        if sample.exists() {
-            let doc = load(sample).expect("sample pdf should load");
-            assert!(
-                doc.toc.len() >= 5,
-                "expected nested outline in sample pdf, got {:?}",
-                doc.toc
-            );
-            assert!(doc.toc.iter().any(|item| item.level >= 2));
-            assert!(doc.toc.iter().any(|item| item.level >= 3));
+        if !sample.exists() {
+            return;
         }
+        if !poppler_tool_available("pdfinfo") || !poppler_tool_available("pdftohtml") {
+            eprintln!("skipping sample_pdf_extracts_nested_outline: poppler tools not installed");
+            return;
+        }
+        let doc = load(sample).expect("sample pdf should load");
+        assert!(
+            doc.toc.len() >= 5,
+            "expected nested outline in sample pdf, got {:?}",
+            doc.toc
+        );
+        assert!(doc.toc.iter().any(|item| item.level >= 2));
+        assert!(doc.toc.iter().any(|item| item.level >= 3));
     }
 
     #[test]
@@ -788,6 +802,12 @@ mod tests {
     fn sample_pdf_cover_stays_within_cover_max_dim() {
         let sample = Path::new("samples/iris-demo.pdf");
         if !sample.exists() {
+            return;
+        }
+        if !poppler_tool_available("pdftoppm") {
+            eprintln!(
+                "skipping sample_pdf_cover_stays_within_cover_max_dim: pdftoppm not installed"
+            );
             return;
         }
         let dir = std::env::temp_dir().join(format!(

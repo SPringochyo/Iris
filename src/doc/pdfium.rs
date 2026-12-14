@@ -25,6 +25,7 @@ type FpdfDword = u32;
 const FPDF_BITMAP_BGRA: c_int = 4;
 const FPDF_ANNOT: c_int = 0x01;
 const FPDF_LCD_TEXT: c_int = 0x02;
+#[cfg(unix)]
 const MMAP_TRIM_MIN_BYTES: usize = 4 * 1024 * 1024;
 const RENDERS_PER_MMAP_TRIM: u32 = 8;
 const RENDERS_PER_SESSION_REOPEN: u32 = 24;
