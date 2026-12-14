@@ -2394,23 +2394,30 @@ impl IrisApp {
     }
 
     pub(crate) fn ensure_pdf_search_text(&mut self, cx: &mut Context<Self>) {
-        let Some((book_id, page_count, path)) = self.reader.as_ref().and_then(|reader| {
-            let crate::doc::Content::Fixed(fixed) = &reader.doc.content else {
-                return None;
-            };
-            if fixed.kind != crate::doc::FixedKind::Pdf
-                || fixed.page_count == 0
-                || !reader.doc.search_text.is_empty()
-                || reader.search_text_loading
-            {
-                return None;
-            }
-            let path = fixed.source.clone().or_else(|| {
-                self.book_by_id(reader.book_id)
-                    .map(|book| book.path.clone())
-            })?;
-            Some((reader.book_id, fixed.page_count, path))
-        }) else {
+        let Some((book_id, page_count, path, pdf_session)) =
+            self.reader.as_ref().and_then(|reader| {
+                let crate::doc::Content::Fixed(fixed) = &reader.doc.content else {
+                    return None;
+                };
+                if fixed.kind != crate::doc::FixedKind::Pdf
+                    || fixed.page_count == 0
+                    || !reader.doc.search_text.is_empty()
+                    || reader.search_text_loading
+                {
+                    return None;
+                }
+                let path = fixed.source.clone().or_else(|| {
+                    self.book_by_id(reader.book_id)
+                        .map(|book| book.path.clone())
+                })?;
+                Some((
+                    reader.book_id,
+                    fixed.page_count,
+                    path,
+                    fixed.pdf_session.clone(),
+                ))
+            })
+        else {
             return;
         };
 
@@ -2418,7 +2425,11 @@ impl IrisApp {
             reader.search_text_loading = true;
         }
         let task = cx.background_spawn(async move {
-            let pages = crate::doc::pdf::extract_text_pages(&path, page_count);
+            let pages = crate::doc::pdf::extract_text_pages_with_session(
+                &path,
+                page_count,
+                pdf_session.as_ref(),
+            );
             trim_allocator_heap();
             pages
         });

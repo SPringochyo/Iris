@@ -104,6 +104,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Fetch prebuilt PDFium DLL for Windows
+        shell: pwsh
+        run: |
+          $depsDir = "dist\win-deps"
+          New-Item -ItemType Directory -Force -Path $depsDir | Out-Null
+          $tgz = Join-Path $env:RUNNER_TEMP "pdfium-win-x64.tgz"
+          $extract = Join-Path $env:RUNNER_TEMP "pdfium-extract"
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz" -OutFile $tgz
+          tar -xzf $tgz -C $extract
+          Copy-Item (Join-Path $extract "bin\pdfium.dll") (Join-Path $depsDir "pdfium.dll") -Force
+          Copy-Item (Join-Path $extract "LICENSE") (Join-Path $depsDir "PDFIUM-LICENSE.txt") -Force
+          if (-not (Test-Path (Join-Path $depsDir "pdfium.dll"))) {
+            throw "pdfium.dll missing after extraction"
+          }
+
       - name: Ensure Inno Setup is installed
         shell: pwsh
         run: |

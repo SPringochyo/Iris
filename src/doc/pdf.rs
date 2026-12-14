@@ -46,6 +46,22 @@ pub struct PdfProbe {
 }
 
 pub fn probe(path: &Path) -> Result<PdfProbe, String> {
+    match probe_poppler(path) {
+        Ok(probe) => Ok(probe),
+        Err(probe_err) => {
+            let session = super::pdfium::PdfSession::open(path).map_err(|_| probe_err)?;
+            let (title, author) = session.metadata();
+            Ok(PdfProbe {
+                title,
+                author,
+                pages: session.page_count(),
+                aspect: session.aspect(),
+            })
+        }
+    }
+}
+
+fn probe_poppler(path: &Path) -> Result<PdfProbe, String> {
     let mut cmd = Command::new("pdfinfo");
     cmd.arg(path).env("LC_ALL", "C");
     let output = run_command_output(cmd)
@@ -115,21 +131,28 @@ fn parse_page_size(value: &str) -> Option<(f32, f32)> {
 }
 
 pub fn load(path: &Path) -> Result<Document, String> {
-    let (info, pdf_session, toc) = match probe(path) {
+    let (info, pdf_session, toc) = match probe_poppler(path) {
         Ok(info) => {
             let session = super::pdfium::PdfSession::open(path).ok();
-            let toc = extract_outline(path, info.pages);
+            let mut toc = extract_outline(path, info.pages);
+            if toc.is_empty()
+                && let Some(session) = session.as_ref()
+            {
+                toc = session.extract_outline();
+            }
             (info, session, toc)
         }
         Err(probe_err) => {
             let session = super::pdfium::PdfSession::open(path).map_err(|_| probe_err)?;
+            let (title, author) = session.metadata();
             let info = PdfProbe {
-                title: None,
-                author: None,
+                title,
+                author,
                 pages: session.page_count(),
                 aspect: session.aspect(),
             };
-            (info, Some(session), Vec::new())
+            let toc = session.extract_outline();
+            (info, Some(session), toc)
         }
     };
     let search_text = Vec::new();
@@ -388,7 +411,16 @@ fn flatten_outline(nodes: &[OutlineNode], level: u8, page_count: usize, out: &mu
     }
 }
 
+#[allow(dead_code)]
 pub fn extract_text_pages(path: &Path, page_count: usize) -> Vec<String> {
+    extract_text_pages_with_session(path, page_count, None)
+}
+
+pub fn extract_text_pages_with_session(
+    path: &Path,
+    page_count: usize,
+    session: Option<&Arc<super::pdfium::PdfSession>>,
+) -> Vec<String> {
     let mut cmd = Command::new("pdftotext");
     cmd.args(["-layout", "-enc", "UTF-8"])
         .arg(path)
@@ -402,7 +434,15 @@ pub fn extract_text_pages(path: &Path, page_count: usize) -> Vec<String> {
                 .map(|page| page.trim().to_string())
                 .collect::<Vec<_>>()
         }
-        _ => Vec::new(),
+        _ => {
+            if let Some(session) = session {
+                session.extract_text_pages()
+            } else if let Ok(session) = super::pdfium::PdfSession::open(path) {
+                session.extract_text_pages()
+            } else {
+                Vec::new()
+            }
+        }
     };
     if pages.len() > page_count {
         pages.truncate(page_count);
@@ -413,8 +453,18 @@ pub fn extract_text_pages(path: &Path, page_count: usize) -> Vec<String> {
     pages
 }
 
-/// Extracts normalized word boxes for a single PDF page with `pdftotext -tsv`.
+/// Extracts normalized word boxes for a single PDF page with `pdftotext -tsv`,
+/// falling back to PDFium (`FPDFText_*`) when Poppler is unavailable.
+#[allow(dead_code)]
 pub fn page_words(path: &Path, page: usize) -> Result<Vec<PageWord>, String> {
+    page_words_with_session(path, None, page)
+}
+
+pub fn page_words_with_session(
+    path: &Path,
+    session: Option<&Arc<super::pdfium::PdfSession>>,
+    page: usize,
+) -> Result<Vec<PageWord>, String> {
     let mut cmd = Command::new("pdftotext");
     cmd.args([
         "-tsv",
@@ -428,13 +478,29 @@ pub fn page_words(path: &Path, page: usize) -> Result<Vec<PageWord>, String> {
     .arg(path)
     .arg("-")
     .env("LC_ALL", "C");
-    let output = run_command_output(cmd)
-        .map_err(|err| format!("Не найден pdftotext (пакет poppler): {err}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Не удалось извлечь слова PDF: {}", err.trim()));
+    match run_command_output(cmd) {
+        Ok(output) if output.status.success() => {
+            Ok(parse_tsv_words(&String::from_utf8_lossy(&output.stdout)))
+        }
+        Ok(output) => {
+            if let Some(session) = session
+                && let Ok(words) = session.page_words(page)
+            {
+                return Ok(words);
+            }
+            let err = String::from_utf8_lossy(&output.stderr);
+            Err(format!("Не удалось извлечь слова PDF: {}", err.trim()))
+        }
+        Err(err) => {
+            if let Some(session) = session {
+                return session.page_words(page);
+            }
+            if let Ok(opened) = super::pdfium::PdfSession::open(path) {
+                return opened.page_words(page);
+            }
+            Err(format!("Не найден pdftotext (пакет poppler): {err}"))
+        }
     }
-    Ok(parse_tsv_words(&String::from_utf8_lossy(&output.stdout)))
 }
 
 fn parse_tsv_words(tsv: &str) -> Vec<PageWord> {

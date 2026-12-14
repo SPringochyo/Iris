@@ -690,6 +690,16 @@ fn soffice_program() -> PathBuf {
                 }
             }
         }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let candidate = PathBuf::from(local)
+                .join("Programs")
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
     }
     PathBuf::from("soffice")
 }

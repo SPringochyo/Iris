@@ -39,7 +39,7 @@ PDF support on Linux also requires `poppler` / `poppler-utils` (`pdftoppm`, `pdf
 
 ### Windows (`.exe`)
 
-Download and run `iris-windows-x86_64-setup.exe` from GitHub Releases. The installer registers Iris in the **"Open with"** menu (without overriding your current default applications). In the setup wizard, you can optionally select installing LibreOffice via `winget` for full DOCX/PPTX layout rendering; without it, DOCX/PPTX files open in the built-in lightweight mode.
+Download and run `iris-windows-x86_64-setup.exe` from GitHub Releases. The installer bundles `pdfium.dll` so PDF rendering, table of contents, search, and text selection work out of the box, and registers Iris in the **"Open with"** menu (without overriding your current default applications). In the setup wizard, you can optionally select installing LibreOffice (via `winget` or direct download) for full DOCX/PPTX layout rendering; without it, DOCX/PPTX files open in the built-in lightweight mode.
 
 ### Building and Running from Source
 

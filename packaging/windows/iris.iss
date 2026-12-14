@@ -8,6 +8,9 @@ AppName=Iris
 AppVersion={#MyAppVersion}
 AppVerName=Iris {#MyAppVersion}
 AppPublisher=Iris Contributors
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductName=Iris
+VersionInfoDescription=Iris Setup
 DefaultDirName={autopf}\Iris
 DefaultGroupName=Iris
 AllowNoIcons=yes
@@ -29,14 +32,25 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+english.OptionalComponentsGroup=Optional components:
+russian.OptionalComponentsGroup=Дополнительные компоненты:
+english.InstallLibreOfficeTask=Install LibreOffice (optional, for full DOCX/PPTX layout)
+russian.InstallLibreOfficeTask=Установить LibreOffice (опционально, для полной вёрстки DOCX/PPTX)
+english.InstallingLibreOfficeMsg=Installing optional LibreOffice...
+russian.InstallingLibreOfficeMsg=Установка дополнительного LibreOffice...
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "install_libreoffice"; Description: "Install LibreOffice via winget (optional, for full DOCX/PPTX layout)"; GroupDescription: "Optional components:"; Flags: unchecked; Check: CanOfferLibreOfficeInstall
+Name: "install_libreoffice"; Description: "{cm:InstallLibreOfficeTask}"; GroupDescription: "{cm:OptionalComponentsGroup}"; Flags: unchecked; Check: CanOfferLibreOfficeInstall
 
 [Files]
 Source: "..\..\target\release\iris.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\win-deps\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\win-deps\PDFIUM-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\packaging\iris.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\packaging\windows\uninstall-full.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\packaging\windows\install-libreoffice.ps1"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\samples\*"; DestDir: "{app}\samples"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -140,7 +154,7 @@ Root: HKA; Subkey: "Software\Iris\Capabilities\FileAssociations"; ValueType: str
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Iris"; ValueData: "Software\Iris\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
-Filename: "winget.exe"; Parameters: "install --id TheDocumentFoundation.LibreOffice -e --accept-package-agreements --accept-source-agreements"; StatusMsg: "Installing optional LibreOffice..."; Tasks: install_libreoffice; Flags: runhidden waituntilterminated skipifdoesntexist
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{tmp}\install-libreoffice.ps1"""; StatusMsg: "{cm:InstallingLibreOfficeMsg}"; Tasks: install_libreoffice; Flags: waituntilterminated
 Filename: "{app}\iris.exe"; Description: "{cm:LaunchProgram,Iris}"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -148,24 +162,13 @@ function HasLibreOffice(): Boolean;
 begin
   Result :=
     FileExists(ExpandConstant('{commonpf64}\LibreOffice\program\soffice.exe')) or
-    FileExists(ExpandConstant('{commonpf32}\LibreOffice\program\soffice.exe'));
-end;
-
-function HasWinget(): Boolean;
-var
-  OutPath: string;
-begin
-  Result := FileSearch('winget.exe', GetEnv('PATH')) <> '';
-  if not Result then
-  begin
-    OutPath := ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe');
-    Result := FileExists(OutPath);
-  end;
+    FileExists(ExpandConstant('{commonpf32}\LibreOffice\program\soffice.exe')) or
+    FileExists(ExpandConstant('{localappdata}\Programs\LibreOffice\program\soffice.exe'));
 end;
 
 function CanOfferLibreOfficeInstall(): Boolean;
 begin
-  Result := (not HasLibreOffice()) and HasWinget();
+  Result := not HasLibreOffice();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -218,7 +218,7 @@ pub fn load_page_words(
     match fixed.kind {
         FixedKind::Pdf => {
             let path = fixed.source.as_deref().unwrap_or(book_path);
-            pdf::page_words(path, page)
+            pdf::page_words_with_session(path, fixed.pdf_session.as_ref(), page)
         }
         FixedKind::Djvu => djvu::page_words(book_path, page, 1600),
         FixedKind::Slides => Ok(Vec::new()),

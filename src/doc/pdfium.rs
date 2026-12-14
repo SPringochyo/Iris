@@ -6,7 +6,8 @@
 //! move straight into `gpui::RenderImage` with zero channel conversion or PNG
 //! round-trips.
 
-use std::ffi::{c_char, c_int, c_void};
+use super::{PageRect, PageWord, TocItem};
+use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +21,10 @@ use smallvec::smallvec;
 type FpdfDocument = *mut c_void;
 type FpdfPage = *mut c_void;
 type FpdfBitmap = *mut c_void;
+type FpdfBookmark = *mut c_void;
+type FpdfDest = *mut c_void;
+type FpdfAction = *mut c_void;
+type FpdfTextPage = *mut c_void;
 type FpdfDword = u32;
 
 const FPDF_BITMAP_BGRA: c_int = 4;
@@ -46,6 +51,38 @@ struct PdfiumApi {
     bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
     render_page_bitmap:
         unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
+    get_meta_text:
+        Option<unsafe extern "C" fn(FpdfDocument, *const c_char, *mut c_void, c_ulong) -> c_ulong>,
+    bookmark_get_first_child:
+        Option<unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfBookmark>,
+    bookmark_get_next_sibling:
+        Option<unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfBookmark>,
+    bookmark_get_title: Option<unsafe extern "C" fn(FpdfBookmark, *mut c_void, c_ulong) -> c_ulong>,
+    bookmark_get_dest: Option<unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfDest>,
+    bookmark_get_action: Option<unsafe extern "C" fn(FpdfBookmark) -> FpdfAction>,
+    action_get_dest: Option<unsafe extern "C" fn(FpdfDocument, FpdfAction) -> FpdfDest>,
+    dest_get_dest_page_index: Option<unsafe extern "C" fn(FpdfDocument, FpdfDest) -> c_int>,
+    text_load_page: Option<unsafe extern "C" fn(FpdfPage) -> FpdfTextPage>,
+    text_close_page: Option<unsafe extern "C" fn(FpdfTextPage)>,
+    text_count_chars: Option<unsafe extern "C" fn(FpdfTextPage) -> c_int>,
+    text_get_unicode: Option<unsafe extern "C" fn(FpdfTextPage, c_int) -> u32>,
+    text_get_char_box: Option<
+        unsafe extern "C" fn(FpdfTextPage, c_int, *mut f64, *mut f64, *mut f64, *mut f64) -> c_int,
+    >,
+    page_to_device: Option<
+        unsafe extern "C" fn(
+            FpdfPage,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            f64,
+            f64,
+            *mut c_int,
+            *mut c_int,
+        ) -> c_int,
+    >,
 }
 
 // SAFETY: Every call into PDFium FFI is serialized via `PDFIUM_LOCK`.
@@ -75,6 +112,14 @@ fn candidate_library_paths() -> Vec<PathBuf> {
                 paths.push(lo_dir.join("pdfiumlo.dll"));
                 paths.push(lo_dir.join("pdfium.dll"));
             }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let lo_dir = PathBuf::from(local)
+                .join("Programs")
+                .join("LibreOffice")
+                .join("program");
+            paths.push(lo_dir.join("pdfiumlo.dll"));
+            paths.push(lo_dir.join("pdfium.dll"));
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -187,6 +232,129 @@ fn load_api() -> Result<&'static PdfiumApi, String> {
                                         b"FPDF_RenderPageBitmap\0"
                                     )
                                     .map_err(|e| e.to_string())?,
+                                get_meta_text: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        *const c_char,
+                                        *mut c_void,
+                                        c_ulong,
+                                    ) -> c_ulong>(
+                                        b"FPDF_GetMetaText\0"
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                bookmark_get_first_child: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfBookmark,
+                                    ) -> FpdfBookmark>(
+                                        b"FPDFBookmark_GetFirstChild\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                bookmark_get_next_sibling: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfBookmark,
+                                    ) -> FpdfBookmark>(
+                                        b"FPDFBookmark_GetNextSibling\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                bookmark_get_title: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfBookmark,
+                                        *mut c_void,
+                                        c_ulong,
+                                    ) -> c_ulong>(
+                                        b"FPDFBookmark_GetTitle\0"
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                bookmark_get_dest: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfBookmark,
+                                    ) -> FpdfDest>(
+                                        b"FPDFBookmark_GetDest\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                bookmark_get_action: lib
+                                    .get::<unsafe extern "C" fn(FpdfBookmark) -> FpdfAction>(
+                                        b"FPDFBookmark_GetAction\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                action_get_dest: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfAction,
+                                    ) -> FpdfDest>(
+                                        b"FPDFAction_GetDest\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                dest_get_dest_page_index: lib
+                                    .get::<unsafe extern "C" fn(FpdfDocument, FpdfDest) -> c_int>(
+                                        b"FPDFDest_GetDestPageIndex\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                text_load_page: lib
+                                    .get::<unsafe extern "C" fn(FpdfPage) -> FpdfTextPage>(
+                                        b"FPDFText_LoadPage\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                text_close_page: lib
+                                    .get::<unsafe extern "C" fn(FpdfTextPage)>(
+                                        b"FPDFText_ClosePage\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                text_count_chars: lib
+                                    .get::<unsafe extern "C" fn(FpdfTextPage) -> c_int>(
+                                        b"FPDFText_CountChars\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                text_get_unicode: lib
+                                    .get::<unsafe extern "C" fn(FpdfTextPage, c_int) -> u32>(
+                                        b"FPDFText_GetUnicode\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                text_get_char_box: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfTextPage,
+                                        c_int,
+                                        *mut f64,
+                                        *mut f64,
+                                        *mut f64,
+                                        *mut f64,
+                                    ) -> c_int>(
+                                        b"FPDFText_GetCharBox\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                page_to_device: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfPage,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        f64,
+                                        f64,
+                                        *mut c_int,
+                                        *mut c_int,
+                                    ) -> c_int>(
+                                        b"FPDF_PageToDevice\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
                                 _lib: lib,
                             };
                             let _guard = PDFIUM_LOCK.lock().ok();
@@ -490,6 +658,490 @@ impl PdfSession {
     }
 }
 
+fn decode_utf16_le(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&ch| ch != 0)
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+#[derive(Clone, Debug)]
+struct PdfiumBookmarkNode {
+    title: String,
+    page: Option<usize>,
+    children: Vec<PdfiumBookmarkNode>,
+}
+
+fn first_bookmark_descendant_page(nodes: &[PdfiumBookmarkNode]) -> Option<usize> {
+    for node in nodes {
+        if let Some(page) = node.page {
+            return Some(page);
+        }
+        if let Some(page) = first_bookmark_descendant_page(&node.children) {
+            return Some(page);
+        }
+    }
+    None
+}
+
+fn flatten_pdfium_bookmarks(nodes: &[PdfiumBookmarkNode], level: u8, out: &mut Vec<TocItem>) {
+    for node in nodes {
+        let page = node
+            .page
+            .or_else(|| first_bookmark_descendant_page(&node.children));
+        let next_level = if !node.title.is_empty()
+            && let Some(page) = page
+        {
+            out.push(TocItem {
+                title: node.title.clone(),
+                level: level.clamp(1, 6),
+                section: page,
+            });
+            (level + 1).min(6)
+        } else {
+            level
+        };
+        flatten_pdfium_bookmarks(&node.children, next_level, out);
+    }
+}
+
+impl PdfSession {
+    /// Reads `"Title"` and `"Author"` document metadata via `FPDF_GetMetaText`.
+    pub fn metadata(&self) -> (Option<String>, Option<String>) {
+        let Ok(api) = load_api() else {
+            return (None, None);
+        };
+        let Some(get_meta_text) = api.get_meta_text else {
+            return (None, None);
+        };
+        let Ok(inner) = self.inner.lock() else {
+            return (None, None);
+        };
+        let Ok(_guard) = PDFIUM_LOCK.lock() else {
+            return (None, None);
+        };
+        let read_tag = |tag: &[u8]| -> Option<String> {
+            let needed =
+                unsafe { get_meta_text(inner.doc, tag.as_ptr().cast(), std::ptr::null_mut(), 0) };
+            if needed <= 2 {
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let written = unsafe {
+                get_meta_text(
+                    inner.doc,
+                    tag.as_ptr().cast(),
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                )
+            };
+            let len = (written as usize).min(buf.len());
+            decode_utf16_le(&buf[..len])
+        };
+        (read_tag(b"Title\0"), read_tag(b"Author\0"))
+    }
+
+    /// Extracts the nested PDF bookmark tree (outline) via PDFium.
+    pub fn extract_outline(&self) -> Vec<TocItem> {
+        let Ok(api) = load_api() else {
+            return Vec::new();
+        };
+        let (
+            Some(get_first_child),
+            Some(get_next_sibling),
+            Some(get_title),
+            Some(get_dest),
+            Some(dest_page_index),
+        ) = (
+            api.bookmark_get_first_child,
+            api.bookmark_get_next_sibling,
+            api.bookmark_get_title,
+            api.bookmark_get_dest,
+            api.dest_get_dest_page_index,
+        )
+        else {
+            return Vec::new();
+        };
+        let Ok(inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let Ok(_guard) = PDFIUM_LOCK.lock() else {
+            return Vec::new();
+        };
+
+        let mut remaining_nodes = 10_000usize;
+        #[allow(clippy::too_many_arguments)]
+        fn collect_siblings(
+            doc: FpdfDocument,
+            mut current: FpdfBookmark,
+            depth: usize,
+            page_count: usize,
+            remaining: &mut usize,
+            get_first_child: unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfBookmark,
+            get_next_sibling: unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfBookmark,
+            get_title: unsafe extern "C" fn(FpdfBookmark, *mut c_void, c_ulong) -> c_ulong,
+            get_dest: unsafe extern "C" fn(FpdfDocument, FpdfBookmark) -> FpdfDest,
+            get_action: Option<unsafe extern "C" fn(FpdfBookmark) -> FpdfAction>,
+            action_get_dest: Option<unsafe extern "C" fn(FpdfDocument, FpdfAction) -> FpdfDest>,
+            dest_page_index: unsafe extern "C" fn(FpdfDocument, FpdfDest) -> c_int,
+        ) -> Vec<PdfiumBookmarkNode> {
+            if depth > 16 || *remaining == 0 || page_count == 0 {
+                return Vec::new();
+            }
+            let mut nodes = Vec::new();
+            while !current.is_null() && *remaining > 0 {
+                *remaining -= 1;
+                let title_len = unsafe { get_title(current, std::ptr::null_mut(), 0) };
+                let title = if title_len > 2 {
+                    let mut buf = vec![0u8; title_len as usize];
+                    let written = unsafe { get_title(current, buf.as_mut_ptr().cast(), title_len) };
+                    let len = (written as usize).min(buf.len());
+                    decode_utf16_le(&buf[..len]).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let mut dest = unsafe { get_dest(doc, current) };
+                if dest.is_null()
+                    && let (Some(get_act), Some(act_dest)) = (get_action, action_get_dest)
+                {
+                    let action = unsafe { get_act(current) };
+                    if !action.is_null() {
+                        dest = unsafe { act_dest(doc, action) };
+                    }
+                }
+                let page = if !dest.is_null() {
+                    let idx = unsafe { dest_page_index(doc, dest) };
+                    if idx >= 0 && (idx as usize) < page_count {
+                        Some(idx as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let first_child = unsafe { get_first_child(doc, current) };
+                let children = if !first_child.is_null() {
+                    collect_siblings(
+                        doc,
+                        first_child,
+                        depth + 1,
+                        page_count,
+                        remaining,
+                        get_first_child,
+                        get_next_sibling,
+                        get_title,
+                        get_dest,
+                        get_action,
+                        action_get_dest,
+                        dest_page_index,
+                    )
+                } else {
+                    Vec::new()
+                };
+                nodes.push(PdfiumBookmarkNode {
+                    title,
+                    page,
+                    children,
+                });
+                current = unsafe { get_next_sibling(doc, current) };
+            }
+            nodes
+        }
+
+        let first = unsafe { get_first_child(inner.doc, std::ptr::null_mut()) };
+        if first.is_null() {
+            return Vec::new();
+        }
+        let tree = collect_siblings(
+            inner.doc,
+            first,
+            0,
+            self.page_count,
+            &mut remaining_nodes,
+            get_first_child,
+            get_next_sibling,
+            get_title,
+            get_dest,
+            api.bookmark_get_action,
+            api.action_get_dest,
+            dest_page_index,
+        );
+        let mut out = Vec::new();
+        flatten_pdfium_bookmarks(&tree, 1, &mut out);
+        out
+    }
+
+    /// Extracts plain searchable text for every page via `FPDFText_*`.
+    pub fn extract_text_pages(&self) -> Vec<String> {
+        let mut pages = vec![String::new(); self.page_count];
+        let Ok(api) = load_api() else {
+            return pages;
+        };
+        let (
+            Some(text_load_page),
+            Some(text_close_page),
+            Some(text_count_chars),
+            Some(text_get_unicode),
+        ) = (
+            api.text_load_page,
+            api.text_close_page,
+            api.text_count_chars,
+            api.text_get_unicode,
+        )
+        else {
+            return pages;
+        };
+        let Ok(inner) = self.inner.lock() else {
+            return pages;
+        };
+        let Ok(_guard) = PDFIUM_LOCK.lock() else {
+            return pages;
+        };
+        for (page_index, slot) in pages.iter_mut().enumerate() {
+            let page = unsafe { (api.load_page)(inner.doc, page_index as c_int) };
+            if page.is_null() {
+                continue;
+            }
+            let text_page = unsafe { text_load_page(page) };
+            if !text_page.is_null() {
+                let count = unsafe { text_count_chars(text_page) };
+                if count > 0 {
+                    let mut buf = String::with_capacity(count as usize);
+                    let mut prev_cr = false;
+                    for i in 0..count {
+                        let code = unsafe { text_get_unicode(text_page, i) };
+                        let Some(ch) = char::from_u32(code) else {
+                            continue;
+                        };
+                        if ch == '\r' {
+                            buf.push('\n');
+                            prev_cr = true;
+                            continue;
+                        }
+                        if ch == '\n' && prev_cr {
+                            prev_cr = false;
+                            continue;
+                        }
+                        prev_cr = false;
+                        if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
+                            continue;
+                        }
+                        buf.push(ch);
+                    }
+                    *slot = buf.trim().to_string();
+                }
+                unsafe { text_close_page(text_page) };
+            }
+            unsafe { (api.close_page)(page) };
+        }
+        pages
+    }
+
+    /// Extracts normalized word bounding boxes for one page via `FPDFText_*`.
+    pub fn page_words(&self, page_index: usize) -> Result<Vec<PageWord>, String> {
+        if page_index >= self.page_count {
+            return Ok(Vec::new());
+        }
+        let api = load_api()?;
+        let (
+            Some(text_load_page),
+            Some(text_close_page),
+            Some(text_count_chars),
+            Some(text_get_unicode),
+            Some(text_get_char_box),
+        ) = (
+            api.text_load_page,
+            api.text_close_page,
+            api.text_count_chars,
+            api.text_get_unicode,
+            api.text_get_char_box,
+        )
+        else {
+            return Err("PDFium text extraction API unavailable".to_string());
+        };
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| "PDF session lock poisoned".to_string())?;
+        let _guard = PDFIUM_LOCK
+            .lock()
+            .map_err(|_| "PDFium lock poisoned".to_string())?;
+        let page = unsafe { (api.load_page)(inner.doc, page_index as c_int) };
+        if page.is_null() {
+            return Err(format!(
+                "Не удалось загрузить страницу PDF {}",
+                page_index + 1
+            ));
+        }
+        let page_w = unsafe { (api.get_page_width_f)(page) }.max(1.0);
+        let page_h = unsafe { (api.get_page_height_f)(page) }.max(1.0);
+        let text_page = unsafe { text_load_page(page) };
+        if text_page.is_null() {
+            unsafe { (api.close_page)(page) };
+            return Ok(Vec::new());
+        }
+
+        let count = unsafe { text_count_chars(text_page) };
+        let mut words = Vec::new();
+        let mut current_text = String::new();
+        let mut word_bounds: Option<(f32, f32, f32, f32)> = None;
+        let mut current_line = 1u32;
+        let mut current_paragraph = 1u32;
+        let mut last_line_y: Option<(f32, f32)> = None; // (top, height)
+        let mut saw_newline_since_word = false;
+        let mut blank_line_break = false;
+
+        const DEV_SCALE: i32 = 10_000;
+        let to_norm_rect = |l: f64, r: f64, b: f64, t: f64| -> (f32, f32, f32, f32) {
+            if let Some(page_to_device) = api.page_to_device {
+                let (mut dx0, mut dy0, mut dx1, mut dy1) = (0, 0, 0, 0);
+                let ok0 = unsafe {
+                    page_to_device(
+                        page, 0, 0, DEV_SCALE, DEV_SCALE, 0, l, t, &mut dx0, &mut dy0,
+                    )
+                };
+                let ok1 = unsafe {
+                    page_to_device(
+                        page, 0, 0, DEV_SCALE, DEV_SCALE, 0, r, b, &mut dx1, &mut dy1,
+                    )
+                };
+                if ok0 != 0 && ok1 != 0 {
+                    let x0 = (dx0.min(dx1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0);
+                    let x1 = (dx0.max(dx1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0);
+                    let y0 = (dy0.min(dy1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0);
+                    let y1 = (dy0.max(dy1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0);
+                    return (x0, y0, x1, y1);
+                }
+            }
+            let x0 = (l.min(r) as f32 / page_w).clamp(0.0, 1.0);
+            let x1 = (l.max(r) as f32 / page_w).clamp(0.0, 1.0);
+            let y0 = ((page_h - t.max(b) as f32) / page_h).clamp(0.0, 1.0);
+            let y1 = ((page_h - t.min(b) as f32) / page_h).clamp(0.0, 1.0);
+            (x0, y0, x1, y1)
+        };
+
+        let flush_word = |words: &mut Vec<PageWord>,
+                          text: &mut String,
+                          bounds: &mut Option<(f32, f32, f32, f32)>,
+                          line: u32,
+                          paragraph: u32| {
+            if !text.is_empty()
+                && let Some((x0, y0, x1, y1)) = bounds.take()
+            {
+                words.push(PageWord {
+                    text: std::mem::take(text),
+                    rect: PageRect {
+                        x: x0,
+                        y: y0,
+                        w: (x1 - x0).max(0.001),
+                        h: (y1 - y0).max(0.002),
+                    },
+                    line,
+                    paragraph,
+                });
+            } else {
+                text.clear();
+                *bounds = None;
+            }
+        };
+
+        let mut newline_run = 0u32;
+        let mut prev_char_cr = false;
+        for i in 0..count {
+            let code = unsafe { text_get_unicode(text_page, i) };
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            if ch == '\r' || ch == '\n' {
+                if ch == '\n' && prev_char_cr {
+                    prev_char_cr = false;
+                    continue;
+                }
+                prev_char_cr = ch == '\r';
+                flush_word(
+                    &mut words,
+                    &mut current_text,
+                    &mut word_bounds,
+                    current_line,
+                    current_paragraph,
+                );
+                newline_run += 1;
+                saw_newline_since_word = true;
+                if newline_run >= 2 {
+                    blank_line_break = true;
+                }
+                continue;
+            }
+            prev_char_cr = false;
+            // Skip soft-hyphen / zero-width control separators while treating whitespace as word boundaries.
+            if ch == '\0' || ch == '\u{0002}' || ch.is_whitespace() || ch.is_control() {
+                flush_word(
+                    &mut words,
+                    &mut current_text,
+                    &mut word_bounds,
+                    current_line,
+                    current_paragraph,
+                );
+                continue;
+            }
+            newline_run = 0;
+
+            let (mut l, mut r, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let has_box =
+                unsafe { text_get_char_box(text_page, i, &mut l, &mut r, &mut b, &mut t) };
+            let (x0, y0, x1, y1) = if has_box != 0 {
+                to_norm_rect(l, r, b, t)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let char_h = (y1 - y0).max(0.004);
+
+            if current_text.is_empty() {
+                if let Some((prev_y, prev_h)) = last_line_y {
+                    let ref_h = prev_h.max(char_h).max(0.006);
+                    let dy = (y0 - prev_y).abs();
+                    if blank_line_break || dy > ref_h * 1.45 {
+                        current_line += 1;
+                        current_paragraph += 1;
+                    } else if saw_newline_since_word || dy > ref_h * 0.55 {
+                        current_line += 1;
+                    }
+                }
+                saw_newline_since_word = false;
+                blank_line_break = false;
+                last_line_y = Some((y0, char_h));
+            }
+
+            current_text.push(ch);
+            if has_box != 0 {
+                word_bounds = Some(match word_bounds {
+                    Some((bx0, by0, bx1, by1)) => {
+                        (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1))
+                    }
+                    None => (x0, y0, x1, y1),
+                });
+            }
+        }
+        flush_word(
+            &mut words,
+            &mut current_text,
+            &mut word_bounds,
+            current_line,
+            current_paragraph,
+        );
+
+        unsafe {
+            text_close_page(text_page);
+            (api.close_page)(page);
+        }
+        Ok(words)
+    }
+}
+
 /// Wraps an already-BGRA buffer directly into `gpui::RenderImage` with zero copy or swizzle.
 pub fn bgra_bytes_to_render_image(
     width: u32,
@@ -544,5 +1196,38 @@ mod tests {
             .expect("clipped render should succeed");
         let clip_bytes = clip.as_bytes(0).expect("clip frame 0 present");
         assert_eq!(clip_bytes.len(), (768 - 128) * (896 - 128) * 4);
+    }
+
+    #[test]
+    fn pdfium_session_extracts_outline_text_and_words() {
+        let sample = Path::new("samples/iris-demo.pdf");
+        if !sample.exists() {
+            return;
+        }
+        let session = match PdfSession::open(sample) {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("skipping pdfium outline/text/words check: {err}");
+                return;
+            }
+        };
+        let toc = session.extract_outline();
+        assert!(
+            toc.len() >= 5,
+            "expected nested outline from PDFium, got {toc:?}"
+        );
+        let pages = session.extract_text_pages();
+        assert_eq!(pages.len(), session.page_count());
+        assert!(
+            pages.iter().any(|p| !p.trim().is_empty()),
+            "expected extracted text across sample pdf pages"
+        );
+        let words = session.page_words(0).expect("page 0 words");
+        assert!(!words.is_empty(), "expected non-empty word boxes on page 0");
+        assert!(
+            words
+                .iter()
+                .all(|w| w.rect.x >= 0.0 && w.rect.y >= 0.0 && w.rect.x <= 1.0 && w.rect.y <= 1.0)
+        );
     }
 }

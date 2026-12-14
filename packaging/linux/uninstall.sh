@@ -34,6 +34,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+PREFIX="${PREFIX%/}"
+[ -n "$PREFIX" ] || PREFIX="/"
+
 if [ "$PURGE" -eq 1 ] && [ -x "$SCRIPT_DIR/uninstall-full.sh" ]; then
   exec "$SCRIPT_DIR/uninstall-full.sh" --prefix "$PREFIX"
 fi
@@ -61,6 +64,42 @@ main() {
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     $run_as gtk-update-icon-cache -q -t -f "$PREFIX/share/icons/hicolor" || true
+  fi
+
+  local deb_managed=0
+  if command -v dpkg-query >/dev/null 2>&1; then
+    if dpkg-query -W -f='${Status}\n' iris 2>/dev/null | grep -qx 'install ok installed'; then
+      deb_managed=1
+    fi
+  fi
+
+  if [ "$PREFIX" != "/usr" ] && [ "$PREFIX" != "${HOME}/.local" ] && [ "$deb_managed" -eq 0 ]; then
+    if [ "$(id -u)" -eq 0 ] || [ -w "/usr/share/applications" ] || [ -n "$run_as" ]; then
+      $run_as rm -f \
+        "/usr/share/applications/iris.desktop" \
+        "/usr/share/icons/hicolor/scalable/apps/iris.svg" \
+        "/usr/share/icons/hicolor/256x256/apps/iris.png"
+      if command -v update-desktop-database >/dev/null 2>&1; then
+        $run_as update-desktop-database -q "/usr/share/applications" || true
+      fi
+      if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        $run_as gtk-update-icon-cache -q -t -f "/usr/share/icons/hicolor" || true
+      fi
+    fi
+  fi
+
+  if [ "$PREFIX" = "${HOME}/.local" ] && [ -n "${XDG_DATA_HOME:-}" ] && [ "${XDG_DATA_HOME%/}" != "$PREFIX/share" ]; then
+    local xdg_share="${XDG_DATA_HOME%/}"
+    rm -f \
+      "$xdg_share/applications/iris.desktop" \
+      "$xdg_share/icons/hicolor/scalable/apps/iris.svg" \
+      "$xdg_share/icons/hicolor/256x256/apps/iris.png"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q "$xdg_share/applications" || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -q -t -f "$xdg_share/icons/hicolor" || true
+    fi
   fi
 
   if [ "$PURGE" -eq 1 ]; then

@@ -1,8 +1,8 @@
 [package]
 name = "iris"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-description = "Iris — a desktop reader in the spirit of ReadEra"
+description = "Iris — a desktop reader"
 license = "MIT"
 
 [dependencies]
