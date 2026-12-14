@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Iris
+Name[ru]=Ирис
+GenericName=Document Reader
+GenericName[ru]=Читалка документов
+Comment=Desktop reader for PDF, DjVu, Markdown, DOCX, PPTX, XLSX, TXT and source code
+Comment[ru]=Настольная читалка книг и документов
+Exec=iris %F
+Icon=iris
+Terminal=false
+Categories=Office;Viewer;Utility;
+StartupNotify=true
+StartupWMClass=iris-reader
+MimeType=application/pdf;image/vnd.djvu;image/x-djvu;text/markdown;text/plain;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;
+Keywords=reader;pdf;djvu;markdown;docx;ebook;

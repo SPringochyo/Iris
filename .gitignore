@@ -1,0 +1,10 @@
+/target
+/.iris
+/.iris-*
+/dist
+/*.deb
+/*.tar.gz
+/*.exe
+AGENTS.md
+.agents
+.gemini
