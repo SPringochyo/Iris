@@ -53,7 +53,6 @@ Source: "..\..\packaging\windows\uninstall-full.ps1"; DestDir: "{app}"; Flags: i
 Source: "..\..\packaging\windows\install-libreoffice.ps1"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\samples\*"; DestDir: "{app}\samples"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Iris"; Filename: "{app}\iris.exe"; IconFilename: "{app}\iris.ico"

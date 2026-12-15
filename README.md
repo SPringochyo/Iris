@@ -52,8 +52,8 @@ cargo run --release
 Launch directly with a file or folder:
 
 ```bash
-cargo run --release -- samples/iris-demo.md
-cargo run --release -- samples
+cargo run --release -- /path/to/book.pdf
+cargo run --release -- /path/to/books
 ```
 
 Installing dependencies on Arch Linux (Poppler for PDF, optional LibreOffice for DOCX/PPTX):

@@ -5,6 +5,7 @@
 //! which is how DOCX/PPTX reuse the PDF page renderer and word-box selection.
 
 pub mod djvu;
+pub mod links;
 pub mod markdown;
 pub mod office;
 pub mod pdf;
@@ -142,7 +143,7 @@ pub struct Span {
     pub code: bool,
     pub underline: bool,
     pub strike: bool,
-    pub link: bool,
+    pub link: Option<String>,
     pub syntax: SyntaxKind,
 }
 
@@ -190,6 +191,18 @@ pub struct PageRect {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    Url(String),
+    Page(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageLink {
+    pub rect: PageRect,
+    pub target: LinkTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PageWord {
     pub text: String,
     pub rect: PageRect,
@@ -225,6 +238,22 @@ pub fn load_page_words(
     }
 }
 
+/// Extracts clickable link regions for one fixed-document page.
+pub fn load_page_links(
+    book_path: &Path,
+    fixed: &FixedDoc,
+    page: usize,
+) -> Result<Vec<PageLink>, String> {
+    match fixed.kind {
+        FixedKind::Pdf => {
+            let path = fixed.source.as_deref().unwrap_or(book_path);
+            pdf::page_links_with_session(path, fixed.pdf_session.as_ref(), page)
+        }
+        FixedKind::Djvu => djvu::page_links(book_path, page),
+        FixedKind::Slides => Ok(Vec::new()),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Slide {
     pub title: String,
@@ -247,6 +276,7 @@ pub struct Sheet {
 pub struct SheetCell {
     pub text: String,
     pub numeric: bool,
+    pub link: Option<String>,
 }
 
 pub fn push_spans_text(out: &mut String, spans: &[Span]) {

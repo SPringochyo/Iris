@@ -6,7 +6,7 @@
 //! move straight into `gpui::RenderImage` with zero channel conversion or PNG
 //! round-trips.
 
-use super::{PageRect, PageWord, TocItem};
+use super::{LinkTarget, PageLink, PageRect, PageWord, TocItem};
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,20 @@ type FpdfBitmap = *mut c_void;
 type FpdfBookmark = *mut c_void;
 type FpdfDest = *mut c_void;
 type FpdfAction = *mut c_void;
+type FpdfLink = *mut c_void;
 type FpdfTextPage = *mut c_void;
 type FpdfDword = u32;
+
+#[repr(C)]
+#[derive(Default)]
+struct FsRectF {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+const PDFACTION_URI: c_ulong = 3;
 
 const FPDF_BITMAP_BGRA: c_int = 4;
 const FPDF_ANNOT: c_int = 0x01;
@@ -62,6 +74,13 @@ struct PdfiumApi {
     bookmark_get_action: Option<unsafe extern "C" fn(FpdfBookmark) -> FpdfAction>,
     action_get_dest: Option<unsafe extern "C" fn(FpdfDocument, FpdfAction) -> FpdfDest>,
     dest_get_dest_page_index: Option<unsafe extern "C" fn(FpdfDocument, FpdfDest) -> c_int>,
+    link_enumerate: Option<unsafe extern "C" fn(FpdfPage, *mut c_int, *mut FpdfLink) -> c_int>,
+    link_get_annot_rect: Option<unsafe extern "C" fn(FpdfLink, *mut FsRectF) -> c_int>,
+    link_get_dest: Option<unsafe extern "C" fn(FpdfDocument, FpdfLink) -> FpdfDest>,
+    link_get_action: Option<unsafe extern "C" fn(FpdfLink) -> FpdfAction>,
+    action_get_type: Option<unsafe extern "C" fn(FpdfAction) -> c_ulong>,
+    action_get_uri_path:
+        Option<unsafe extern "C" fn(FpdfDocument, FpdfAction, *mut c_void, c_ulong) -> c_ulong>,
     text_load_page: Option<unsafe extern "C" fn(FpdfPage) -> FpdfTextPage>,
     text_close_page: Option<unsafe extern "C" fn(FpdfTextPage)>,
     text_count_chars: Option<unsafe extern "C" fn(FpdfTextPage) -> c_int>,
@@ -298,6 +317,57 @@ fn load_api() -> Result<&'static PdfiumApi, String> {
                                 dest_get_dest_page_index: lib
                                     .get::<unsafe extern "C" fn(FpdfDocument, FpdfDest) -> c_int>(
                                         b"FPDFDest_GetDestPageIndex\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                link_enumerate: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfPage,
+                                        *mut c_int,
+                                        *mut FpdfLink,
+                                    ) -> c_int>(
+                                        b"FPDFLink_Enumerate\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                link_get_annot_rect: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfLink,
+                                        *mut FsRectF,
+                                    ) -> c_int>(
+                                        b"FPDFLink_GetAnnotRect\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                link_get_dest: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfLink,
+                                    ) -> FpdfDest>(
+                                        b"FPDFLink_GetDest\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                link_get_action: lib
+                                    .get::<unsafe extern "C" fn(FpdfLink) -> FpdfAction>(
+                                        b"FPDFLink_GetAction\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                action_get_type: lib
+                                    .get::<unsafe extern "C" fn(FpdfAction) -> c_ulong>(
+                                        b"FPDFAction_GetType\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                action_get_uri_path: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        FpdfAction,
+                                        *mut c_void,
+                                        c_ulong,
+                                    ) -> c_ulong>(
+                                        b"FPDFAction_GetURIPath\0",
                                     )
                                     .ok()
                                     .map(|sym| *sym),
@@ -1140,6 +1210,257 @@ impl PdfSession {
         }
         Ok(words)
     }
+
+    /// Extracts clickable link annotations for one page via `FPDFLink_*`.
+    pub fn page_links(&self, page_index: usize) -> Result<Vec<PageLink>, String> {
+        if page_index >= self.page_count {
+            return Ok(Vec::new());
+        }
+        let api = load_api()?;
+        let (Some(link_enumerate), Some(link_get_annot_rect), Some(link_get_action)) = (
+            api.link_enumerate,
+            api.link_get_annot_rect,
+            api.link_get_action,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| "PDF session lock poisoned".to_string())?;
+        let _guard = PDFIUM_LOCK
+            .lock()
+            .map_err(|_| "PDFium lock poisoned".to_string())?;
+        let page = unsafe { (api.load_page)(inner.doc, page_index as c_int) };
+        if page.is_null() {
+            return Err(format!(
+                "Не удалось загрузить страницу PDF {}",
+                page_index + 1
+            ));
+        }
+        let page_w = unsafe { (api.get_page_width_f)(page) }.max(1.0);
+        let page_h = unsafe { (api.get_page_height_f)(page) }.max(1.0);
+        const DEV_SCALE: i32 = 10_000;
+        let page_to_device = api.page_to_device;
+        let normalize = |left: f32, top: f32, right: f32, bottom: f32| -> Option<PageRect> {
+            let (x0, y0, x1, y1) = if let Some(page_to_device) = page_to_device {
+                let (mut dx0, mut dy0, mut dx1, mut dy1) = (0, 0, 0, 0);
+                let ok0 = unsafe {
+                    page_to_device(
+                        page,
+                        0,
+                        0,
+                        DEV_SCALE,
+                        DEV_SCALE,
+                        0,
+                        left as f64,
+                        top as f64,
+                        &mut dx0,
+                        &mut dy0,
+                    )
+                };
+                let ok1 = unsafe {
+                    page_to_device(
+                        page,
+                        0,
+                        0,
+                        DEV_SCALE,
+                        DEV_SCALE,
+                        0,
+                        right as f64,
+                        bottom as f64,
+                        &mut dx1,
+                        &mut dy1,
+                    )
+                };
+                if ok0 != 0 && ok1 != 0 {
+                    (
+                        (dx0.min(dx1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0),
+                        (dy0.min(dy1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0),
+                        (dx0.max(dx1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0),
+                        (dy0.max(dy1) as f32 / DEV_SCALE as f32).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (
+                        (left.min(right) / page_w).clamp(0.0, 1.0),
+                        ((page_h - top.max(bottom)) / page_h).clamp(0.0, 1.0),
+                        (left.max(right) / page_w).clamp(0.0, 1.0),
+                        ((page_h - top.min(bottom)) / page_h).clamp(0.0, 1.0),
+                    )
+                }
+            } else {
+                (
+                    (left.min(right) / page_w).clamp(0.0, 1.0),
+                    ((page_h - top.max(bottom)) / page_h).clamp(0.0, 1.0),
+                    (left.max(right) / page_w).clamp(0.0, 1.0),
+                    ((page_h - top.min(bottom)) / page_h).clamp(0.0, 1.0),
+                )
+            };
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if w <= 0.001 || h <= 0.001 {
+                return None;
+            }
+            Some(PageRect { x: x0, y: y0, w, h })
+        };
+
+        let mut links = Vec::new();
+        let mut start_pos: c_int = 0;
+        let mut link: FpdfLink = std::ptr::null_mut();
+        while unsafe { link_enumerate(page, &mut start_pos, &mut link) } != 0 {
+            if links.len() >= 4096 {
+                break;
+            }
+            let mut raw_rect = FsRectF::default();
+            if unsafe { link_get_annot_rect(link, &mut raw_rect) } == 0 {
+                continue;
+            }
+            let Some(rect) =
+                normalize(raw_rect.left, raw_rect.top, raw_rect.right, raw_rect.bottom)
+            else {
+                continue;
+            };
+            let mut target = None;
+            let action = unsafe { link_get_action(link) };
+            if !action.is_null()
+                && api.action_get_type.map(|f| unsafe { f(action) }) == Some(PDFACTION_URI)
+                && let Some(get_uri) = api.action_get_uri_path
+            {
+                let needed = unsafe { get_uri(inner.doc, action, std::ptr::null_mut(), 0) };
+                if needed > 0 {
+                    let mut buf = vec![0u8; needed as usize];
+                    let written =
+                        unsafe { get_uri(inner.doc, action, buf.as_mut_ptr().cast(), needed) };
+                    let len = (written as usize).min(buf.len());
+                    let uri = decode_pdf_uri(&buf[..len]);
+                    if !uri.is_empty() {
+                        target = Some(LinkTarget::Url(uri));
+                    }
+                }
+            }
+            if target.is_none() {
+                let action_dest = if !action.is_null() {
+                    api.action_get_dest
+                        .map(|f| unsafe { f(inner.doc, action) })
+                        .unwrap_or(std::ptr::null_mut())
+                } else {
+                    std::ptr::null_mut()
+                };
+                let dest = if !action_dest.is_null() {
+                    action_dest
+                } else {
+                    api.link_get_dest
+                        .map(|f| unsafe { f(inner.doc, link) })
+                        .unwrap_or(std::ptr::null_mut())
+                };
+                if !dest.is_null()
+                    && let Some(dest_page_index) = api.dest_get_dest_page_index
+                {
+                    let idx = unsafe { dest_page_index(inner.doc, dest) };
+                    if idx >= 0 && (idx as usize) < self.page_count {
+                        target = Some(LinkTarget::Page(idx as usize));
+                    }
+                }
+            }
+            if let Some(target) = target {
+                links.push(PageLink { rect, target });
+            }
+        }
+        unsafe { (api.close_page)(page) };
+        Ok(links)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_pdf_with_link() -> Vec<u8> {
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".as_slice(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".as_slice(),
+            b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>".as_slice(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn pdfium_page_links_extracts_uri_annotation() {
+        let path = std::env::temp_dir().join(format!(
+            "iris-pdf-link-test-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, minimal_pdf_with_link()).unwrap();
+        let session = match PdfSession::open(&path) {
+            Ok(session) => session,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("skipping pdfium link check: {err}");
+                return;
+            }
+        };
+        let links = session.page_links(0).expect("page links should load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Url("https://example.com".to_string())
+        );
+        let rect = links[0].rect;
+        assert!(
+            rect.x >= 0.0
+                && rect.y >= 0.0
+                && rect.x + rect.w <= 1.0
+                && rect.y + rect.h <= 1.0
+                && rect.w > 0.0
+                && rect.h > 0.0
+        );
+    }
+}
+
+fn decode_pdf_uri(raw: &[u8]) -> String {
+    let raw = if raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    let utf16 = raw.len() >= 2 && raw.len() % 2 == 0 && raw.contains(&0);
+    if utf16 {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
 }
 
 /// Wraps an already-BGRA buffer directly into `gpui::RenderImage` with zero copy or swizzle.
@@ -1163,71 +1484,4 @@ pub fn rgba_in_place_to_render_image(
         px.swap(0, 2);
     }
     bgra_bytes_to_render_image(width, height, rgba)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pdfium_session_renders_full_and_clipped_bgra_zero_copy() {
-        let sample = Path::new("samples/iris-demo.pdf");
-        if !sample.exists() {
-            return;
-        }
-        let session = match PdfSession::open(sample) {
-            Ok(session) => session,
-            Err(err) => {
-                eprintln!("skipping pdfium zero-copy check: {err}");
-                return;
-            }
-        };
-        assert!(session.page_count() >= 1);
-
-        let full = session
-            .render_region(0, 600, 800, None)
-            .expect("full render should succeed");
-        let full_bytes = full.as_bytes(0).expect("frame 0 present");
-        assert_eq!(full_bytes.len(), 600 * 800 * 4);
-        assert!(full_bytes.as_chunks::<4>().0.iter().any(|px| px[0] < 240));
-
-        let clip = session
-            .render_region(0, 2400, 3200, Some((128, 128, 768, 896)))
-            .expect("clipped render should succeed");
-        let clip_bytes = clip.as_bytes(0).expect("clip frame 0 present");
-        assert_eq!(clip_bytes.len(), (768 - 128) * (896 - 128) * 4);
-    }
-
-    #[test]
-    fn pdfium_session_extracts_outline_text_and_words() {
-        let sample = Path::new("samples/iris-demo.pdf");
-        if !sample.exists() {
-            return;
-        }
-        let session = match PdfSession::open(sample) {
-            Ok(session) => session,
-            Err(err) => {
-                eprintln!("skipping pdfium outline/text/words check: {err}");
-                return;
-            }
-        };
-        let toc = session.extract_outline();
-        assert!(
-            toc.len() >= 5,
-            "expected nested outline from PDFium, got {toc:?}"
-        );
-        let pages = session.extract_text_pages();
-        assert_eq!(pages.len(), session.page_count());
-        assert!(
-            pages.iter().any(|p| !p.trim().is_empty()),
-            "expected extracted text across sample pdf pages"
-        );
-        let words = session.page_words(0).expect("page 0 words");
-        assert!(!words.is_empty(), "expected non-empty word boxes on page 0");
-        assert!(
-            words
-                .iter()
-                .all(|w| w.rect.x >= 0.0 && w.rect.y >= 0.0 && w.rect.x <= 1.0 && w.rect.y <= 1.0)
-        );
-    }
 }

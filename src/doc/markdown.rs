@@ -145,6 +145,7 @@ struct Builder {
     current: Section,
     spans: Vec<Span>,
     style: InlineStyle,
+    link_targets: Vec<String>,
     lists: Vec<ListState>,
     items: Vec<ItemState>,
     quote_depth: usize,
@@ -162,6 +163,7 @@ impl Builder {
             current: Section::default(),
             spans: Vec::new(),
             style: InlineStyle::default(),
+            link_targets: Vec::new(),
             lists: Vec::new(),
             items: Vec::new(),
             quote_depth: 0,
@@ -352,7 +354,10 @@ impl Builder {
             Tag::Strong => self.style.bold += 1,
             Tag::Emphasis => self.style.italic += 1,
             Tag::Strikethrough => self.style.strike += 1,
-            Tag::Link { .. } => self.style.link += 1,
+            Tag::Link { dest_url, .. } => {
+                self.style.link += 1;
+                self.link_targets.push(dest_url.to_string());
+            }
             Tag::FootnoteDefinition(_) => {}
             Tag::HtmlBlock => {}
             Tag::DefinitionList
@@ -406,7 +411,10 @@ impl Builder {
             TagEnd::Strong => self.style.bold = self.style.bold.saturating_sub(1),
             TagEnd::Emphasis => self.style.italic = self.style.italic.saturating_sub(1),
             TagEnd::Strikethrough => self.style.strike = self.style.strike.saturating_sub(1),
-            TagEnd::Link => self.style.link = self.style.link.saturating_sub(1),
+            TagEnd::Link => {
+                self.style.link = self.style.link.saturating_sub(1);
+                self.link_targets.pop();
+            }
             TagEnd::FootnoteDefinition
             | TagEnd::HtmlBlock
             | TagEnd::DefinitionList
@@ -429,7 +437,11 @@ impl Builder {
             code,
             underline: false,
             strike: style.strike > 0,
-            link: style.link > 0 && !code,
+            link: if style.link > 0 && !code {
+                self.link_targets.last().cloned()
+            } else {
+                None
+            },
             syntax: super::SyntaxKind::Plain,
         };
         if let Some(last) = self.spans.last_mut()
@@ -484,7 +496,7 @@ impl Builder {
                 .next()
                 .unwrap_or(dest)
                 .trim_start_matches("file://");
-            let decoded = decode_percent(clean);
+            let decoded = super::links::decode_percent(clean);
             let candidate = PathBuf::from(decoded);
             if candidate.is_absolute() {
                 candidate
@@ -527,7 +539,8 @@ impl Builder {
         if self.table.is_some() {
             self.table = None;
         }
-        let flow = finish_flow(self.sections, self.current);
+        let mut flow = finish_flow(self.sections, self.current);
+        super::links::annotate_flow_bare_urls(&mut flow);
         let toc = flow.toc.clone();
         let search_text = make_search_text_flow(&flow);
         let title = meta
@@ -547,38 +560,45 @@ impl Builder {
     }
 }
 
-#[allow(dead_code)]
-fn decode_percent(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(value);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sample_markdown_keeps_nested_headings_in_toc() {
-        let sample = Path::new("samples/iris-demo.md");
-        if sample.exists() {
-            let doc = load(sample).expect("sample markdown should load");
-            assert!(doc.toc.iter().any(|item| item.level == 1));
-            assert!(doc.toc.iter().any(|item| item.level == 2));
-            assert!(doc.toc.iter().any(|item| item.level == 3));
+    fn markdown_extracts_link_targets_and_bare_urls() {
+        let path = std::env::temp_dir().join(format!(
+            "iris-markdown-links-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "# Intro\n\n[site](https://example.com/a) and [go](#intro)\n\nSee https://example.com/x.\n",
+        )
+        .unwrap();
+        let doc = load(&path).expect("markdown should load");
+        let _ = std::fs::remove_file(&path);
+        let Content::Flow(flow) = doc.content else {
+            panic!("expected flow document");
+        };
+        let mut links = Vec::new();
+        for section in &flow.sections {
+            for block in &section.blocks {
+                if let Block::Paragraph { spans } = block {
+                    for span in spans {
+                        if let Some(link) = &span.link {
+                            links.push(link.clone());
+                        }
+                    }
+                }
+            }
         }
+        assert!(links.contains(&"https://example.com/a".to_string()));
+        assert!(links.contains(&"#intro".to_string()));
+        assert!(links.contains(&"https://example.com/x".to_string()));
+        assert!(!links.iter().any(|link| link.ends_with('.')));
     }
 }

@@ -440,6 +440,237 @@ pub(crate) fn horizontal_reader_scrollbar(
     .into_any_element()
 }
 
+/// Target for an overlaid bottom horizontal scrollbar inside the reader viewport.
+#[derive(Clone)]
+pub(crate) enum HorizontalScrollTarget {
+    Flow(ScrollHandle),
+    Source {
+        handles: Vec<ScrollHandle>,
+        entity: WeakEntity<IrisApp>,
+    },
+}
+
+pub(crate) fn compute_content_horizontal_metrics(
+    track_w: f32,
+    track_left: f32,
+    viewport_w: f32,
+    max_x: f32,
+    offset_x: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    if max_x <= 0.5 || track_w <= 8.0 {
+        return None;
+    }
+    let viewport_w = viewport_w.max(1.0);
+    let total_w = (viewport_w + max_x).max(1.0);
+    let thumb_w = ((viewport_w / total_w) * track_w).clamp(28.0, track_w);
+    let travel = (track_w - thumb_w).max(0.0);
+    let offset_x = offset_x.clamp(0.0, max_x);
+    let frac = (offset_x / max_x).clamp(0.0, 1.0);
+    let thumb_left = track_left + frac * travel;
+    Some((max_x, thumb_left, thumb_w, travel, track_left))
+}
+
+fn content_horizontal_metrics(
+    bounds: Bounds<Pixels>,
+    target: &HorizontalScrollTarget,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let track_w = bounds.size.width.as_f32();
+    let track_left = bounds.left().as_f32();
+    let (max_x, viewport_w, offset_x) = match target {
+        HorizontalScrollTarget::Flow(handle) => {
+            let max_x = handle.max_offset().x.as_f32();
+            let viewport_w = handle.bounds().size.width.as_f32().max(1.0);
+            let offset_x = (-handle.offset().x.as_f32()).clamp(0.0, max_x.max(0.0));
+            (max_x, viewport_w, offset_x)
+        }
+        HorizontalScrollTarget::Source { handles, .. } => {
+            let mut max_x = 0.0_f32;
+            let mut viewport_w = None;
+            let mut offset_x = 0.0_f32;
+            for handle in handles
+                .iter()
+                .filter(|handle| handle.bounds().size.width.as_f32() > 1.0)
+            {
+                max_x = max_x.max(handle.max_offset().x.as_f32().max(0.0));
+                viewport_w = Some(handle.bounds().size.width.as_f32().max(1.0));
+                offset_x = offset_x.max((-handle.offset().x.as_f32()).max(0.0));
+            }
+            let viewport_w = viewport_w?;
+            let offset_x = offset_x.clamp(0.0, max_x);
+            (max_x, viewport_w, offset_x)
+        }
+    };
+    compute_content_horizontal_metrics(track_w, track_left, viewport_w, max_x, offset_x)
+}
+
+fn apply_horizontal_scroll(
+    target: &HorizontalScrollTarget,
+    frac: f32,
+    max_x: f32,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let target_x = (frac.clamp(0.0, 1.0) * max_x).max(0.0);
+    match target {
+        HorizontalScrollTarget::Flow(handle) => {
+            let y = handle.offset().y;
+            handle.set_offset(point(gpui::px(-target_x), y));
+            window.refresh();
+        }
+        HorizontalScrollTarget::Source { entity, .. } => {
+            let _ = entity.update(cx, |app, cx| {
+                app.set_source_scroll_x(target_x);
+                cx.notify();
+            });
+            window.refresh();
+        }
+    }
+}
+
+/// Renders an interactive horizontal scrollbar overlaid on the bottom edge of a reader scroll area.
+pub(crate) fn horizontal_content_scrollbar(
+    target: HorizontalScrollTarget,
+    drag_offset: Rc<RefCell<Option<f32>>>,
+    palette: Palette,
+    inset_x: f32,
+    blocked: bool,
+) -> AnyElement {
+    let target_prepaint = target.clone();
+    let drag_prepaint = drag_offset.clone();
+
+    canvas(
+        move |bounds, window, _| {
+            let scrollable = content_horizontal_metrics(bounds, &target_prepaint).is_some()
+                || drag_prepaint.borrow().is_some();
+            if !blocked && scrollable {
+                Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
+            } else {
+                None
+            }
+        },
+        move |bounds, hitbox: Option<Hitbox>, window, _| {
+            let Some((max_x, thumb_left, thumb_w, travel, track_left)) =
+                content_horizontal_metrics(bounds, &target)
+            else {
+                *drag_offset.borrow_mut() = None;
+                return;
+            };
+            if let Some(hitbox) = hitbox.as_ref() {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
+            let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
+            let dragging = drag_offset.borrow().is_some();
+            let bar_h = if hovered || dragging { 8.0 } else { 5.5 };
+            let bar_y = bounds.bottom().as_f32() - bar_h - 3.0;
+            let track_bounds = Bounds::new(
+                point(bounds.left(), gpui::px(bar_y)),
+                size(bounds.size.width, gpui::px(bar_h)),
+            );
+            let thumb_bounds = Bounds::new(
+                point(gpui::px(thumb_left), gpui::px(bar_y)),
+                size(gpui::px(thumb_w), gpui::px(bar_h)),
+            );
+            let radius = Corners::all(gpui::px(bar_h * 0.5));
+            let track_color = if hovered || dragging {
+                palette.border.opacity(0.6)
+            } else {
+                palette.border.opacity(0.28)
+            };
+            let thumb_color = if dragging {
+                palette.accent
+            } else if hovered {
+                palette.text_soft.opacity(0.72)
+            } else {
+                palette.muted.opacity(0.6)
+            };
+            window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
+            window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
+
+            if blocked {
+                *drag_offset.borrow_mut() = None;
+                return;
+            }
+
+            {
+                let hitbox = hitbox.clone();
+                let target = target.clone();
+                let drag_offset = drag_offset.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window))
+                        && let Some((max_x, thumb_left, thumb_w, travel, track_left)) =
+                            content_horizontal_metrics(bounds, &target)
+                    {
+                        let click_x = event.position.x.as_f32();
+                        if click_x >= thumb_left && click_x <= thumb_left + thumb_w {
+                            *drag_offset.borrow_mut() = Some(click_x - thumb_left);
+                            window.refresh();
+                        } else {
+                            let grab = thumb_w * 0.5;
+                            *drag_offset.borrow_mut() = Some(grab);
+                            let target_left = (click_x - track_left - grab).clamp(0.0, travel);
+                            let frac = if travel > 0.0 {
+                                target_left / travel
+                            } else {
+                                0.0
+                            };
+                            apply_horizontal_scroll(&target, frac, max_x, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                });
+            }
+
+            {
+                let hitbox = hitbox.clone();
+                let target = target.clone();
+                let drag_offset = drag_offset.clone();
+                let was_hovered = hovered;
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && let Some(grab) = *drag_offset.borrow()
+                    {
+                        let target_left =
+                            (event.position.x.as_f32() - track_left - grab).clamp(0.0, travel);
+                        let frac = if travel > 0.0 {
+                            target_left / travel
+                        } else {
+                            0.0
+                        };
+                        apply_horizontal_scroll(&target, frac, max_x, window, cx);
+                    } else if hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window)) != was_hovered
+                    {
+                        window.refresh();
+                    }
+                });
+            }
+
+            {
+                let drag_offset = drag_offset.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && drag_offset.borrow().is_some()
+                    {
+                        *drag_offset.borrow_mut() = None;
+                        window.refresh();
+                    }
+                });
+            }
+        },
+    )
+    .absolute()
+    .bottom(px(4.))
+    .left(gpui::px(inset_x))
+    .right(gpui::px(inset_x))
+    .h(px(14.))
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +738,20 @@ mod tests {
         )
         .expect("metrics for single sheet");
         assert_eq!(single_sheet, (false, 10.0, 200.0, 0.0, 10.0));
+    }
+
+    #[test]
+    fn content_horizontal_metrics_handles_fit_and_overflow() {
+        assert_eq!(
+            compute_content_horizontal_metrics(400.0, 20.0, 900.0, 0.0, 0.0),
+            None
+        );
+        let at_start = compute_content_horizontal_metrics(400.0, 20.0, 400.0, 400.0, 0.0)
+            .expect("overflowing content must return metrics");
+        assert_eq!(at_start, (400.0, 20.0, 200.0, 200.0, 20.0));
+
+        let at_end = compute_content_horizontal_metrics(400.0, 20.0, 400.0, 400.0, 400.0)
+            .expect("overflowing content must return metrics");
+        assert_eq!(at_end, (400.0, 220.0, 200.0, 200.0, 20.0));
     }
 }

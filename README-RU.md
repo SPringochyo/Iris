@@ -52,8 +52,8 @@ cargo run --release
 Запуск с открытием файла или каталога:
 
 ```bash
-cargo run --release -- samples/iris-demo.md
-cargo run --release -- samples
+cargo run --release -- /path/to/book.pdf
+cargo run --release -- /path/to/books
 ```
 
 Установка зависимостей на Arch Linux (Poppler для PDF, опциональный LibreOffice для DOCX/PPTX):

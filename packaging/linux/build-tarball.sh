@@ -31,12 +31,6 @@ install -m 0644 "$ROOT_DIR/packaging/iris.png" "$STAGE/iris.png"
 install -m 0644 "$ROOT_DIR/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT_DIR/README.md" "$STAGE/README.md"
 
-if [ -d "$ROOT_DIR/samples" ]; then
-  cp -r "$ROOT_DIR/samples" "$STAGE/samples"
-  find "$STAGE/samples" -type d -exec chmod 0755 {} +
-  find "$STAGE/samples" -type f -exec chmod 0644 {} +
-fi
-
 mkdir -p "$OUT_DIR"
 tar -C "$WORK_DIR" -czf "$OUT_TAR" "$PKG_NAME"
 echo "Built $OUT_TAR"

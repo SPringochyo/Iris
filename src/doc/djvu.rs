@@ -3,7 +3,9 @@
 //! Page text layers are transformed into normalized word boxes for selection;
 //! rendered pages are persisted as PNGs in the shared page cache.
 
-use super::{Content, Document, FixedDoc, FixedKind, PageRect, PageWord, TocItem};
+use super::{
+    Content, Document, FixedDoc, FixedKind, LinkTarget, PageLink, PageRect, PageWord, TocItem,
+};
 use crate::model::{Format, data_root, stable_id};
 use djvu_rs::Document as DjvuHandle;
 use djvu_rs::text::{TextZone, TextZoneKind};
@@ -168,6 +170,105 @@ fn bookmark_page(url: &str) -> Option<usize> {
         .collect();
     let page = digits.parse::<usize>().ok()?;
     page.checked_sub(1)
+}
+
+/// Extracts clickable link regions from DjVu annotations.
+pub fn page_links(path: &Path, page: usize) -> Result<Vec<PageLink>, String> {
+    let doc = open_document(path)?;
+    let page_count = doc.page_count();
+    let page_ref = doc
+        .page(page)
+        .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
+    let links = doc
+        .inner()
+        .page(page)
+        .ok()
+        .and_then(|underlying| underlying.hyperlinks().ok())
+        .unwrap_or_default();
+    let page_w = page_ref.width().max(1) as f32;
+    let page_h = page_ref.height().max(1) as f32;
+    let rotation = page_ref.rotation();
+    let mut out = Vec::new();
+    for area in links {
+        let url = area.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let Some(rect) = link_rect(&area.shape, rotation, page_w, page_h) else {
+            continue;
+        };
+        let target = if url.starts_with('#') {
+            bookmark_page(url)
+                .filter(|index| *index < page_count)
+                .map(LinkTarget::Page)
+                .unwrap_or_else(|| LinkTarget::Url(url.to_string()))
+        } else {
+            LinkTarget::Url(url.to_string())
+        };
+        out.push(PageLink { rect, target });
+    }
+    Ok(out)
+}
+
+fn link_rect(
+    shape: &djvu_rs::annotation::Shape,
+    rotation: djvu_rs::Rotation,
+    page_w: f32,
+    page_h: f32,
+) -> Option<PageRect> {
+    let (x, y, w, h) = shape_bbox(shape)?;
+    let u0 = x as f32 / page_w;
+    let u1 = (x + w) as f32 / page_w;
+    let v0 = y as f32 / page_h;
+    let v1 = (y + h) as f32 / page_h;
+    let (x0, x1, y0, y1) = match rotation {
+        djvu_rs::Rotation::None => (u0, u1, 1.0 - v1, 1.0 - v0),
+        djvu_rs::Rotation::Rot180 => (1.0 - u1, 1.0 - u0, v0, v1),
+        djvu_rs::Rotation::Cw90 => (v0, v1, u0, u1),
+        djvu_rs::Rotation::Ccw90 => (1.0 - v1, 1.0 - v0, 1.0 - u1, 1.0 - u0),
+    };
+    let x0 = x0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    let rect_w = x1 - x0;
+    let rect_h = y1 - y0;
+    if rect_w <= 0.001 || rect_h <= 0.001 {
+        return None;
+    }
+    Some(PageRect {
+        x: x0,
+        y: y0,
+        w: rect_w,
+        h: rect_h,
+    })
+}
+
+fn shape_bbox(shape: &djvu_rs::annotation::Shape) -> Option<(u32, u32, u32, u32)> {
+    use djvu_rs::annotation::Shape;
+    let (x, y, width, height) = match shape {
+        Shape::Rect(rect) | Shape::Oval(rect) | Shape::Text(rect) => {
+            (rect.x, rect.y, rect.width, rect.height)
+        }
+        Shape::Poly(points) => {
+            let (&(first_x, first_y), rest) = points.split_first()?;
+            let (min_x, min_y, max_x, max_y) = rest.iter().fold(
+                (first_x, first_y, first_x, first_y),
+                |(min_x, min_y, max_x, max_y), &(px, py)| {
+                    (min_x.min(px), min_y.min(py), max_x.max(px), max_y.max(py))
+                },
+            );
+            (min_x, min_y, max_x - min_x, max_y - min_y)
+        }
+        Shape::Line(x1, y1, x2, y2) => {
+            let min_x = (*x1).min(*x2);
+            let min_y = (*y1).min(*y2);
+            let max_x = (*x1).max(*x2);
+            let max_y = (*y1).max(*y2);
+            (min_x, min_y, max_x - min_x, max_y - min_y)
+        }
+    };
+    (width > 0 && height > 0).then_some((x, y, width, height))
 }
 
 /// Extracts normalized word boxes from the DjVu text layer.
@@ -381,6 +482,48 @@ pub fn render_page(path: &Path, page: usize, target_width: u32) -> Result<PathBu
     .map_err(|err| format!("Не удалось сохранить страницу DjVu: {err}"))?;
     fs::rename(&tmp, &out).map_err(|err| format!("Не удалось сохранить страницу DjVu: {err}"))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use djvu_rs::annotation::{Rect, Shape};
+
+    #[test]
+    fn link_rect_normalizes_bbox_and_rotation() {
+        let shape = Shape::Rect(Rect {
+            x: 0,
+            y: 50,
+            width: 100,
+            height: 50,
+        });
+        let none = link_rect(&shape, djvu_rs::Rotation::None, 200.0, 200.0).unwrap();
+        assert!((none.x - 0.0).abs() < 0.001);
+        assert!((none.y - 0.5).abs() < 0.001);
+        assert!((none.w - 0.5).abs() < 0.001);
+        assert!((none.h - 0.25).abs() < 0.001);
+
+        let cw = link_rect(&shape, djvu_rs::Rotation::Cw90, 200.0, 200.0).unwrap();
+        assert!((cw.x - 0.25).abs() < 0.001);
+        assert!((cw.y - 0.0).abs() < 0.001);
+        assert!((cw.w - 0.25).abs() < 0.001);
+        assert!((cw.h - 0.5).abs() < 0.001);
+
+        let ccw = link_rect(&shape, djvu_rs::Rotation::Ccw90, 200.0, 200.0).unwrap();
+        assert!((ccw.x - 0.5).abs() < 0.001);
+        assert!((ccw.y - 0.5).abs() < 0.001);
+        assert!((ccw.w - 0.25).abs() < 0.001);
+        assert!((ccw.h - 0.5).abs() < 0.001);
+
+        let rot = link_rect(&shape, djvu_rs::Rotation::Rot180, 200.0, 200.0).unwrap();
+        assert!((rot.x - 0.5).abs() < 0.001);
+        assert!((rot.y - 0.25).abs() < 0.001);
+
+        let poly = Shape::Poly(vec![(10, 20), (30, 10), (20, 40)]);
+        let bbox = shape_bbox(&poly).unwrap();
+        assert_eq!(bbox, (10, 10, 20, 30));
+        assert!(shape_bbox(&Shape::Line(1, 2, 2, 2)).is_none());
+    }
 }
 
 pub fn render_cover(path: &Path) -> Result<PathBuf, String> {

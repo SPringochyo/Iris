@@ -8,9 +8,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Div, Element, ElementId,
     FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, SharedString,
-    StrikethroughStyle, StyledImage, StyledText, TextLayout, TextRun, UnderlineStyle, Window, div,
-    font, img, px, rgb,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle,
+    SharedString, StrikethroughStyle, StyledImage, StyledText, TextLayout, TextRun, UnderlineStyle,
+    Window, div, font, img, px, relative, rgb,
 };
 
 use crate::doc::{Span, SyntaxKind};
@@ -78,7 +78,7 @@ fn runs_for_spans(spans: &[Span], style: RichStyle<'_>) -> (String, Vec<TextRun>
     let mut text = String::new();
     let mut runs = Vec::new();
     for span in spans {
-        let span_color = if span.link {
+        let span_color = if span.link.is_some() {
             style.palette.accent
         } else if span.syntax != SyntaxKind::Plain {
             syntax_color(span.syntax, style.palette)
@@ -108,13 +108,14 @@ fn runs_for_spans(spans: &[Span], style: RichStyle<'_>) -> (String, Vec<TextRun>
         } else {
             None
         };
-        let underline = (span.underline || span.link).then_some(UnderlineStyle {
-            thickness: px(1.),
+        let deco_thickness = (style.size / 19.0).clamp(0.75, 4.0);
+        let underline = (span.underline || span.link.is_some()).then_some(UnderlineStyle {
+            thickness: px(deco_thickness),
             color: Some(span_color),
             wavy: false,
         });
         let strike = span.strike.then_some(StrikethroughStyle {
-            thickness: px(1.),
+            thickness: px(deco_thickness),
             color: Some(span_color),
         });
         push_run(
@@ -335,6 +336,29 @@ pub fn selectable_rich_text_with(
     on_down: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_move: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    selectable_rich_text_impl(id, spans, style, allow_margin_drag, true, on_down, on_move)
+}
+
+pub fn selectable_rich_text_intrinsic(
+    id: impl Into<ElementId>,
+    spans: &[Span],
+    style: RichStyle<'_>,
+    on_down: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_move: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    selectable_rich_text_impl(id, spans, style, true, false, on_down, on_move)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectable_rich_text_impl(
+    id: impl Into<ElementId>,
+    spans: &[Span],
+    style: RichStyle<'_>,
+    allow_margin_drag: bool,
+    full_width: bool,
+    on_down: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_move: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let (text, runs) = runs_for_spans(spans, style);
     if text.is_empty() {
         return div().into_any_element();
@@ -348,15 +372,18 @@ pub fn selectable_rich_text_with(
         on_down: Rc::new(on_down),
         on_move: Rc::new(on_move),
     };
-    div()
+    let mut wrap = div()
         .id(wrap_id)
-        .w_full()
         .font_family(style.family)
         .text_size(px(style.size))
         .line_height(px(style.line))
-        .text_color(style.color)
-        .child(element)
-        .into_any_element()
+        .text_color(style.color);
+    wrap = if full_width {
+        wrap.w_full()
+    } else {
+        wrap.whitespace_nowrap()
+    };
+    wrap.child(element).into_any_element()
 }
 
 pub fn syntax_color(kind: SyntaxKind, palette: &Palette) -> Hsla {
@@ -398,7 +425,21 @@ pub struct CodeSelection {
     pub selected: Option<Range<usize>>,
     pub on_down: Rc<dyn Fn(usize, &mut Window, &mut App)>,
     pub on_move: Rc<dyn Fn(usize, &mut Window, &mut App)>,
-    pub on_up: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+#[derive(Clone)]
+pub struct CodeBlockOptions {
+    pub scale: f32,
+    pub scroll_handle: Option<ScrollHandle>,
+}
+
+impl Default for CodeBlockOptions {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            scroll_handle: None,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,8 +452,10 @@ pub fn code_block(
     palette: &Palette,
     matcher: Option<&SearchMatcher>,
     selection: Option<CodeSelection>,
+    options: CodeBlockOptions,
 ) -> Div {
-    let line_height = (font_size * 1.58).max(18.0);
+    let scale = options.scale.max(0.25);
+    let line_height = (font_size * 1.58).max(14.0 * scale);
     let selected = selection
         .as_ref()
         .and_then(|selection| selection.selected.clone());
@@ -441,24 +484,24 @@ pub fn code_block(
         .flex()
         .items_center()
         .justify_between()
-        .h(px(30.))
-        .px(px(12.))
+        .h(px(32. * scale))
+        .px(px(12. * scale))
         .border_b_1()
         .border_color(palette.border)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .text_size(px(9.5))
+                .gap(px(8. * scale))
+                .text_size(px(11. * scale))
                 .font_family(MONO)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.muted)
                 .child(language)
                 .child(
                     div()
-                        .text_size(px(9.))
-                        .text_color(palette.muted.opacity(0.7))
+                        .text_size(px(10.5 * scale))
+                        .text_color(palette.muted.opacity(0.75))
                         .child(format!("{lines} {}", tr("стр.", "lines"))),
                 ),
         )
@@ -467,12 +510,12 @@ pub fn code_block(
                 .id(SharedString::from(format!("copy-code-{id}")))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .h(px(22.))
-                .px(px(7.))
-                .rounded_sm()
+                .gap(px(4. * scale))
+                .h(px(22. * scale))
+                .px(px(8. * scale))
+                .rounded(px(3. * scale))
                 .cursor_pointer()
-                .text_size(px(9.5))
+                .text_size(px(11. * scale))
                 .text_color(palette.muted)
                 .hover(|style| style.bg(palette.hover).text_color(palette.text))
                 .on_click(move |_, _, cx| {
@@ -481,22 +524,35 @@ pub fn code_block(
                 .child(tr("Копировать", "Copy")),
         );
 
+    let mut scroll_area = div()
+        .id(scroll_id)
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .overflow_x_scroll();
+    if let Some(handle) = options.scroll_handle.as_ref() {
+        scroll_area = scroll_area.track_scroll(handle);
+    }
+
     div()
         .w_full()
-        .mb(px(14.))
-        .rounded_md()
+        .mb(px(14. * scale))
+        .rounded(px(6. * scale))
         .bg(palette.code_bg)
         .border_1()
         .border_color(palette.border)
         .overflow_hidden()
         .child(header)
         .child(
-            div().id(scroll_id).w_full().overflow_x_scroll().child(
+            scroll_area.child(
                 div()
                     .flex()
+                    .flex_row()
+                    .flex_none()
                     .items_start()
-                    .min_w(px(0.))
-                    .p(px(12.))
+                    .min_w(relative(1.0))
+                    .p(px(12. * scale))
                     .font_family(MONO)
                     .text_size(px(font_size))
                     .line_height(px(line_height))
@@ -504,8 +560,8 @@ pub fn code_block(
                     .child(
                         div()
                             .flex_none()
-                            .pr(px(14.))
-                            .mr(px(12.))
+                            .pr(px(14. * scale))
+                            .mr(px(12. * scale))
                             .border_r_1()
                             .border_color(palette.border)
                             .text_color(palette.muted.opacity(0.65))
@@ -516,14 +572,12 @@ pub fn code_block(
                         let rendered: AnyElement = if let Some(selection) = selection {
                             let down = selection.on_down;
                             let moved = selection.on_move;
-                            let up = selection.on_up;
-                            selectable_rich_text(
+                            selectable_rich_text_intrinsic(
                                 SharedString::from(format!("code-select-{id}")),
                                 spans,
                                 style.with_selection(selected),
                                 move |index, window, cx| down(index, window, cx),
                                 move |index, window, cx| moved(index, window, cx),
-                                move |window, cx| up(window, cx),
                             )
                         } else {
                             div()
@@ -572,7 +626,7 @@ pub fn table_block(
     palette: &Palette,
     width: f32,
 ) -> gpui::Stateful<Div> {
-    table_block_with(header, rows, palette, width, |_, _, text, _| {
+    table_block_with(header, rows, palette, width, 1.0, |_, _, text, _| {
         div().child(text.to_string()).into_any_element()
     })
 }
@@ -582,11 +636,13 @@ pub fn table_block_with<F>(
     rows: &[Vec<String>],
     palette: &Palette,
     width: f32,
+    doc_scale: f32,
     mut render_cell: F,
 ) -> gpui::Stateful<Div>
 where
     F: FnMut(usize, usize, &str, bool) -> AnyElement,
 {
+    let doc_scale = doc_scale.max(0.25);
     let columns = rows
         .iter()
         .map(Vec::len)
@@ -594,14 +650,15 @@ where
         .max()
         .unwrap_or(0)
         .max(1);
-    let cell_width = ((width - 4.0) / columns as f32).clamp(96.0, 260.0);
+    let cell_width =
+        ((width - 4.0 * doc_scale) / columns as f32).clamp(110.0 * doc_scale, 580.0 * doc_scale);
     let table_width = cell_width * columns as f32;
     let mut table = div()
         .flex()
         .flex_col()
         .w(px(table_width))
         .flex_none()
-        .rounded_md()
+        .rounded(px(6. * doc_scale))
         .border_1()
         .border_color(palette.border)
         .overflow_hidden();
@@ -613,6 +670,7 @@ where
             palette,
             true,
             cell_width,
+            doc_scale,
             &mut render_cell,
         ));
     }
@@ -624,6 +682,7 @@ where
             palette,
             false,
             cell_width,
+            doc_scale,
             &mut render_cell,
         ));
     }
@@ -635,11 +694,12 @@ where
     div()
         .id(id)
         .w_full()
-        .mb(px(15.))
+        .mb(px(15. * doc_scale))
         .overflow_x_scroll()
         .child(table)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn table_row_with<F>(
     cells: &[String],
     row_index: usize,
@@ -647,6 +707,7 @@ fn table_row_with<F>(
     palette: &Palette,
     header: bool,
     cell_width: f32,
+    doc_scale: f32,
     render_cell: &mut F,
 ) -> Div
 where
@@ -664,13 +725,13 @@ where
             div()
                 .flex_none()
                 .w(px(cell_width))
-                .px(px(9.))
-                .py(px(7.))
+                .px(px(10. * doc_scale))
+                .py(px(8. * doc_scale))
                 .border_r_1()
                 .border_b_1()
                 .border_color(palette.border)
-                .text_size(px(11.5))
-                .line_height(px(16.))
+                .text_size(px(13.5 * doc_scale))
+                .line_height(px(19. * doc_scale))
                 .text_color(if header {
                     palette.text
                 } else {
@@ -694,31 +755,34 @@ pub fn image_block(
     height: Option<u32>,
     palette: &Palette,
     max_width: f32,
+    doc_scale: f32,
 ) -> Div {
+    let doc_scale = doc_scale.max(0.25);
     let (source_w, source_h) = width
         .zip(height)
         .or_else(|| image::image_dimensions(path).ok())
         .unwrap_or((800, 450));
-    let max_w = max_width.min(720.0);
-    let max_h = 540.0;
-    let scale = (max_w / source_w.max(1) as f32)
-        .min(max_h / source_h.max(1) as f32)
+    let base_max_w = (max_width / doc_scale).min(960.0);
+    let base_max_h = 540.0;
+    let base_fit = (base_max_w / source_w.max(1) as f32)
+        .min(base_max_h / source_h.max(1) as f32)
         .min(1.0);
-    let display_w = (source_w.max(1) as f32 * scale).max(80.0);
-    let display_h = (source_h.max(1) as f32 * scale).max(60.0);
+    let display_w = (source_w.max(1) as f32 * base_fit * doc_scale).max(80.0 * doc_scale);
+    let display_h = (source_h.max(1) as f32 * base_fit * doc_scale).max(60.0 * doc_scale);
+    let max_w = max_width.min(960.0 * doc_scale);
     let mut block = div()
         .w_full()
-        .mb(px(18.))
+        .mb(px(18. * doc_scale))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(7.))
+        .gap(px(7. * doc_scale))
         .child(
             img(path.to_path_buf())
                 .w(px(display_w))
                 .h(px(display_h))
                 .object_fit(ObjectFit::Contain)
-                .rounded_md()
+                .rounded(px(6. * doc_scale))
                 .border_1()
                 .border_color(palette.border),
         );
@@ -727,8 +791,8 @@ pub fn image_block(
             div()
                 .max_w(px(max_w))
                 .text_center()
-                .text_size(px(10.5))
-                .line_height(px(15.))
+                .text_size(px(12.5 * doc_scale))
+                .line_height(px(17.5 * doc_scale))
                 .text_color(palette.muted)
                 .child(caption.to_string()),
         );

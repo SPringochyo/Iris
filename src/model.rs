@@ -420,6 +420,9 @@ impl FontChoice {
     }
 }
 
+pub const MIN_CODE_FONT_SIZE: f32 = 9.0;
+pub const MAX_CODE_FONT_SIZE: f32 = 36.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReaderSettings {
     pub theme: ThemeKind,
@@ -436,11 +439,18 @@ pub struct ReaderSettings {
     pub ui_scale: f32,
     #[serde(default)]
     pub accent: AccentColor,
+    #[serde(default = "default_code_font_size")]
+    pub code_font_size: f32,
 }
 
 /// Default interface scale.
 pub fn default_ui_scale() -> f32 {
     1.0
+}
+
+/// Default monospace font size for source-code documents.
+pub fn default_code_font_size() -> f32 {
+    14.0
 }
 
 impl Default for ReaderSettings {
@@ -456,6 +466,7 @@ impl Default for ReaderSettings {
             language: Language::Ru,
             ui_scale: default_ui_scale(),
             accent: AccentColor::Teal,
+            code_font_size: default_code_font_size(),
         }
     }
 }
@@ -475,6 +486,20 @@ impl ReaderSettings {
 
     pub fn decrease_font(&mut self) {
         self.font_size = (self.font_size - 1.0).clamp(14.0, 34.0);
+    }
+
+    pub fn increase_code_font(&mut self) {
+        self.code_font_size =
+            (self.code_font_size + 1.0).clamp(MIN_CODE_FONT_SIZE, MAX_CODE_FONT_SIZE);
+    }
+
+    pub fn decrease_code_font(&mut self) {
+        self.code_font_size =
+            (self.code_font_size - 1.0).clamp(MIN_CODE_FONT_SIZE, MAX_CODE_FONT_SIZE);
+    }
+
+    pub fn reset_code_font(&mut self) {
+        self.code_font_size = default_code_font_size();
     }
 }
 
@@ -550,6 +575,12 @@ pub fn add_folder_root(folders: &mut Vec<PathBuf>, folder: &Path) -> bool {
     true
 }
 
+pub fn remove_folder_books(books: &mut Vec<Book>, folder: &Path) -> usize {
+    let before = books.len();
+    books.retain(|book| !(book.path.starts_with(folder) && !book.is_reading()));
+    before - books.len()
+}
+
 pub fn data_root() -> PathBuf {
     if let Ok(dir) = std::env::var("IRIS_DATA_DIR")
         && !dir.trim().is_empty()
@@ -607,37 +638,6 @@ fn default_user_data_dir() -> Option<PathBuf> {
         }
         None
     }
-}
-
-/// Locates the bundled `samples/` directory in development checkouts and packaged installs.
-pub fn samples_dir() -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        let local = cwd.join("samples");
-        if local.is_dir() {
-            return Some(local);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        let sibling = exe_dir.join("samples");
-        if sibling.is_dir() {
-            return Some(sibling);
-        }
-        if let Some(prefix) = exe_dir.parent() {
-            let shared = prefix.join("share").join("iris").join("samples");
-            if shared.is_dir() {
-                return Some(shared);
-            }
-        }
-    }
-    for system_dir in ["/usr/local/share/iris/samples", "/usr/share/iris/samples"] {
-        let path = PathBuf::from(system_dir);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    None
 }
 
 pub fn ensure_dirs() -> std::io::Result<()> {
@@ -911,10 +911,11 @@ mod tests {
 
     #[test]
     fn reader_settings_roundtrip_preserves_new_fields() {
-        let settings = ReaderSettings {
+        let mut settings = ReaderSettings {
             language: Language::En,
             ui_scale: 1.25,
             accent: AccentColor::Violet,
+            code_font_size: 18.0,
             ..ReaderSettings::default()
         };
         let encoded = serde_json::to_string(&settings).unwrap();
@@ -922,6 +923,15 @@ mod tests {
         assert_eq!(decoded.language, Language::En);
         assert!((decoded.ui_scale - 1.25).abs() < f32::EPSILON);
         assert_eq!(decoded.accent, AccentColor::Violet);
+        assert!((decoded.code_font_size - 18.0).abs() < f32::EPSILON);
+
+        settings.increase_code_font();
+        assert!((settings.code_font_size - 19.0).abs() < f32::EPSILON);
+        settings.decrease_code_font();
+        settings.decrease_code_font();
+        assert!((settings.code_font_size - 17.0).abs() < f32::EPSILON);
+        settings.reset_code_font();
+        assert!((settings.code_font_size - default_code_font_size()).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -940,6 +950,27 @@ mod tests {
     }
 
     #[test]
+    fn remove_folder_books_keeps_reading_and_outside_books() {
+        let mut books = vec![
+            Book::new(Path::new("/tmp/lib/folder/a.pdf")),
+            Book::new(Path::new("/tmp/lib/folder/sub/b.txt")),
+            Book::new(Path::new("/tmp/lib/other/c.txt")),
+        ];
+        books[1].progress = 0.5;
+        books[1].finished = false;
+        let removed = remove_folder_books(&mut books, Path::new("/tmp/lib/folder"));
+        assert_eq!(removed, 1);
+        let paths: Vec<PathBuf> = books.iter().map(|book| book.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/tmp/lib/folder/sub/b.txt"),
+                PathBuf::from("/tmp/lib/other/c.txt"),
+            ]
+        );
+    }
+
+    #[test]
     fn library_folders_roundtrip_and_deduplicate() {
         let mut folders = Vec::new();
         assert!(add_folder_root(&mut folders, Path::new("/tmp/books_root")));
@@ -954,11 +985,5 @@ mod tests {
         let encoded = serde_json::to_string(&library).unwrap();
         let decoded: Library = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.folders, folders);
-    }
-
-    #[test]
-    fn samples_dir_resolves_repo_samples_folder() {
-        let found = samples_dir();
-        assert!(found.as_ref().is_some_and(|dir| dir.is_dir()));
     }
 }

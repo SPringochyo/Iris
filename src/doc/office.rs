@@ -112,7 +112,8 @@ pub fn load_docx(path: &Path) -> Result<Document, String> {
         walk_docx_node(node, &styles, &mut assembler, &mut ctx);
     }
 
-    let (flow, first_h1, style_title) = assembler.finish();
+    let (mut flow, first_h1, style_title) = assembler.finish();
+    super::links::annotate_flow_bare_urls(&mut flow);
     let toc = flow.toc.clone();
     let search_text = make_search_text_flow(&flow);
     let title = core_title
@@ -407,7 +408,7 @@ struct RunStyle {
     italic: bool,
     underline: bool,
     strike: bool,
-    link: bool,
+    link: Option<String>,
 }
 
 fn collect_docx_runs(
@@ -450,7 +451,14 @@ fn collect_docx_runs(
         }
         "hyperlink" => {
             let mut style = inherited.clone();
-            style.link = true;
+            style.link = node
+                .attr("id")
+                .and_then(|id| ctx.rels.get(id).cloned())
+                .or_else(|| {
+                    node.attr("anchor")
+                        .filter(|anchor| !anchor.trim().is_empty())
+                        .map(|anchor| format!("#{anchor}"))
+                });
             for child in &node.children {
                 collect_docx_runs(child, &style, spans, images, ctx);
             }
@@ -497,7 +505,7 @@ fn push_styled(spans: &mut Vec<Span>, text: &str, style: &RunStyle) {
             underline: style.underline,
             strike: style.strike,
             code: false,
-            link: style.link,
+            link: style.link.clone(),
             syntax: super::SyntaxKind::Plain,
         });
     }
@@ -1025,7 +1033,15 @@ pub fn load_xlsx(path: &Path) -> Result<Document, String> {
         let Some(xml_text) = xml::read_zip_text(&mut archive, &entry)? else {
             continue;
         };
-        if let Some(sheet) = parse_sheet(&name, &xml_text, &shared) {
+        let rels_entry = entry
+            .rsplit_once('/')
+            .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
+            .unwrap_or_default();
+        let sheet_rels = match xml::read_zip_text(&mut archive, &rels_entry)? {
+            Some(rels) => parse_relationships(&rels),
+            None => HashMap::new(),
+        };
+        if let Some(sheet) = parse_sheet(&name, &xml_text, &shared, &sheet_rels) {
             sheets.push(sheet);
         }
     }
@@ -1081,7 +1097,12 @@ fn parse_shared_strings(xml_text: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_sheet(name: &str, xml_text: &str, shared: &[String]) -> Option<Sheet> {
+fn parse_sheet(
+    name: &str,
+    xml_text: &str,
+    shared: &[String],
+    sheet_rels: &HashMap<String, String>,
+) -> Option<Sheet> {
     let root = xml::parse(xml_text).ok()?;
     let sheet_data = root.child("sheetData")?;
     let mut rows: Vec<Vec<SheetCell>> = Vec::new();
@@ -1146,7 +1167,14 @@ fn parse_sheet(name: &str, xml_text: &str, shared: &[String]) -> Option<Sheet> {
                 }
             };
             max_cols = max_cols.max(col + 1);
-            cells_in_row.push((col, SheetCell { text, numeric }));
+            cells_in_row.push((
+                col,
+                SheetCell {
+                    text,
+                    numeric,
+                    link: None,
+                },
+            ));
         }
         let mut cells = vec![SheetCell::default(); max_cols];
         for (col, cell) in cells_in_row {
@@ -1157,6 +1185,36 @@ fn parse_sheet(name: &str, xml_text: &str, shared: &[String]) -> Option<Sheet> {
             cells[col] = cell;
         }
         rows.push(cells);
+    }
+
+    for link in root.descendants("hyperlink") {
+        let reference = link.attr("ref").unwrap_or_default().replace('$', "");
+        let Some(col) = column_index(&reference) else {
+            continue;
+        };
+        let row_digits: String = reference
+            .chars()
+            .skip_while(|ch| ch.is_ascii_alphabetic())
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        let Some(row_idx) = row_digits
+            .parse::<usize>()
+            .ok()
+            .and_then(|row| row.checked_sub(1))
+        else {
+            continue;
+        };
+        let target = link
+            .attr("location")
+            .filter(|location| !location.trim().is_empty())
+            .map(|location| format!("#{location}"))
+            .or_else(|| link.attr("id").and_then(|id| sheet_rels.get(id).cloned()));
+        let Some(target) = target.filter(|target| !target.trim().is_empty()) else {
+            continue;
+        };
+        if let Some(cell) = rows.get_mut(row_idx).and_then(|row| row.get_mut(col)) {
+            cell.link = Some(target);
+        }
     }
 
     if rows.is_empty() {
@@ -1230,6 +1288,62 @@ mod tests {
         assert_eq!(fs::read(&small_out).unwrap(), small_bytes);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xlsx_parses_external_and_internal_hyperlinks() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!(
+            "iris-xlsx-link-test-{}-{}.xlsx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = File::create(&tmp).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("xl/workbook.xml", options).unwrap();
+        write!(
+            writer,
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        )
+        .unwrap();
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", options)
+            .unwrap();
+        write!(
+            writer,
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+        )
+        .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet1.xml", options)
+            .unwrap();
+        write!(
+            writer,
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>External</t></is></c><c r="B1" t="inlineStr"><is><t>Internal</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" r:id="rId1"/><hyperlink ref="B1" location="Sheet1!A1"/></hyperlinks></worksheet>"#
+        )
+        .unwrap();
+        writer
+            .start_file("xl/worksheets/_rels/sheet1.xml.rels", options)
+            .unwrap();
+        write!(
+            writer,
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>"#
+        )
+        .unwrap();
+        writer.finish().unwrap();
+
+        let doc = load_xlsx(&tmp).expect("xlsx should load");
+        let _ = fs::remove_file(&tmp);
+        let Content::Sheets(sheets) = doc.content else {
+            panic!("expected sheets");
+        };
+        let row = &sheets.sheets[0].rows[0];
+        assert_eq!(row[0].link.as_deref(), Some("https://example.com"));
+        assert_eq!(row[1].link.as_deref(), Some("#Sheet1!A1"));
     }
 
     #[test]

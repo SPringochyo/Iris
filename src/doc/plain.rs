@@ -86,7 +86,8 @@ fn source_document(path: &Path, text: &str) -> Document {
             let end = start + chunk_lines.len() - 1;
             let mut code = chunk_lines.join("\n");
             code.push('\n');
-            let spans = syntax::highlight(&code, hint.as_deref());
+            let mut spans = syntax::highlight(&code, hint.as_deref());
+            super::links::annotate_bare_urls(&mut spans);
             sections.push(Section {
                 title: Some(format!("Строки {start}–{end}")),
                 level: 99,
@@ -206,10 +207,9 @@ fn flush_paragraph(
     let single_line = !content.contains('\n');
     if single_line && looks_like_chapter_heading(content) && content.chars().count() <= 100 {
         start_section(sections, current, Some(content.to_string()), 1);
-        current.blocks.push(Block::Heading {
-            level: 1,
-            spans: vec![Span::text(content)],
-        });
+        let mut spans = vec![Span::text(content)];
+        super::links::annotate_bare_urls(&mut spans);
+        current.blocks.push(Block::Heading { level: 1, spans });
     } else {
         let mut joined = content
             .lines()
@@ -220,12 +220,66 @@ fn flush_paragraph(
         while joined.contains("  ") {
             joined = joined.replace("  ", " ");
         }
-        current.blocks.push(Block::Paragraph {
-            spans: vec![Span::text(joined)],
-        });
+        let mut spans = vec![Span::text(joined)];
+        super::links::annotate_bare_urls(&mut spans);
+        current.blocks.push(Block::Paragraph { spans });
     }
     *para_count += 1;
     paragraph.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_and_source_make_bare_urls_clickable() {
+        let doc = load(
+            Path::new("note.txt"),
+            "See https://example.com/x.",
+            Format::Txt,
+        )
+        .unwrap();
+        let super::super::Content::Flow(flow) = doc.content else {
+            panic!("expected flow document");
+        };
+        let mut txt_links = Vec::new();
+        for section in &flow.sections {
+            for block in &section.blocks {
+                if let Block::Paragraph { spans } = block {
+                    for span in spans {
+                        if let Some(link) = &span.link {
+                            txt_links.push(link.clone());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(txt_links, vec!["https://example.com/x".to_string()]);
+
+        let doc = load(
+            Path::new("main.rs"),
+            "// https://example.com/z\n",
+            Format::Source,
+        )
+        .unwrap();
+        let super::super::Content::Flow(flow) = doc.content else {
+            panic!("expected source flow document");
+        };
+        let mut source_links = Vec::new();
+        for section in &flow.sections {
+            for block in &section.blocks {
+                if let Block::Code { spans, .. } = block {
+                    for span in spans {
+                        if let Some(link) = &span.link {
+                            source_links.push(link.clone());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(source_links, vec!["https://example.com/z".to_string()]);
+    }
 }
 
 fn looks_like_chapter_heading(text: &str) -> bool {

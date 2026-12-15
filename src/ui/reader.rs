@@ -143,8 +143,8 @@ use crate::model::{Book, Bookmark, Format, ReaderSettings};
 use crate::search::SearchMatcher;
 use crate::theme::{MONO, Palette, SERIF, ui_font};
 use crate::ui::text::{
-    CodeSelection, RichStyle, code_block, image_block, rich_text, selectable_rich_text_with,
-    table_block_with,
+    CodeBlockOptions, CodeSelection, RichStyle, code_block, image_block, rich_text,
+    selectable_rich_text_with, table_block_with,
 };
 use crate::ui::{ButtonKind, action_button, format_badge, icon_button, icons};
 
@@ -173,6 +173,7 @@ pub(crate) fn render_reader(
 
     app.reconcile_layout_after_resize(window, cx);
     app.sync_flow_section_heights(window.viewport_size().width.as_f32());
+    app.sync_source_code_scrolls();
 
     if app
         .reader
@@ -181,6 +182,7 @@ pub(crate) fn render_reader(
     {
         app.ensure_page_image(cx);
         app.ensure_page_words(cx);
+        app.ensure_page_links(cx);
     }
 
     if let Some(reader) = app.reader.as_mut()
@@ -189,9 +191,10 @@ pub(crate) fn render_reader(
     {
         let max = reader.scroll.max_offset().y;
         if max > px(0.) {
+            let x = reader.scroll.offset().x;
             reader
                 .scroll
-                .set_offset(point(px(0.), -max * fraction.clamp(0.0, 1.0)));
+                .set_offset(point(x, -max * fraction.clamp(0.0, 1.0)));
             reader.restored = true;
         }
     }
@@ -209,6 +212,7 @@ pub(crate) fn render_reader(
     let bookmarks = book.map(|book| book.bookmarks.clone()).unwrap_or_default();
     let progress = compute_progress(reader).0;
     let panel = reader.panel;
+    let blocked = panel != ReaderPanel::None || app.settings_open || app.book_menu.is_some();
 
     let presentation = reader.presentation;
     let subtitle = reader_subtitle(reader, &author, format);
@@ -239,6 +243,7 @@ pub(crate) fn render_reader(
                 &title,
                 &author,
                 window.viewport_size().width.as_f32(),
+                blocked,
                 cx,
             ),
             Content::Fixed(fixed) if settings.continuous && !presentation => {
@@ -267,9 +272,9 @@ pub(crate) fn render_reader(
             bounds_for_layout.set(children.first().copied());
         })
         .child(content);
-    let blocked = panel != ReaderPanel::None || app.settings_open || app.book_menu.is_some();
-    let footer = (!presentation)
-        .then(|| render_footer(reader, &palette, progress, settings.continuous, blocked, cx));
+    let footer =
+        (!presentation).then(|| render_footer(reader, &palette, progress, &settings, blocked, cx));
+    let pan_bounds = content_bounds.clone();
 
     let mut root = div()
         .relative()
@@ -284,7 +289,33 @@ pub(crate) fn render_reader(
         .text_color(palette.reading_text)
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.finish_all_selections(cx)),
+            cx.listener(|this, _, window, cx| this.finish_all_selections(window, cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if pan_bounds
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    this.begin_reader_pan(event.position, cx);
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            if event.pressed_button == Some(MouseButton::Right) {
+                this.update_reader_pan(event.position, window, cx);
+            } else if this
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.pan.is_some())
+            {
+                this.finish_reader_pan(cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.finish_reader_pan(cx)),
         );
     if let Some(header) = header {
         root = root.child(header);
@@ -618,6 +649,7 @@ fn bookmark_at<'a>(reader: &ReaderState, bookmarks: &'a [Bookmark]) -> Option<&'
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flow(
     app: &IrisApp,
     reader: &ReaderState,
@@ -628,9 +660,27 @@ fn render_flow(
     doc_title: &str,
     doc_author: &str,
     viewport_width: f32,
+    blocked: bool,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
-    let column_width = settings.text_width.min((viewport_width - 100.0).max(360.0));
+    let doc_format = reader.doc.format;
+    let doc_scale = if doc_format == Format::Markdown {
+        reader.zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM)
+    } else {
+        1.0
+    };
+    let column_width =
+        crate::app::flow_column_width(settings, doc_format, reader.zoom, viewport_width);
+    let frame_w = if doc_format == Format::Markdown {
+        IrisApp::snap_centered_frame_dim(
+            viewport_width.max(320.0),
+            column_width + 48.0 * doc_scale,
+            column_width,
+            reader.scale_factor,
+        )
+    } else {
+        viewport_width.max(320.0)
+    };
 
     let mut scroll = div()
         .id("flow-scroll")
@@ -638,8 +688,7 @@ fn render_flow(
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .items_center()
-        .overflow_y_scroll()
+        .overflow_scroll()
         .track_scroll(&reader.scroll)
         .on_mouse_down(
             MouseButton::Left,
@@ -653,7 +702,7 @@ fn render_flow(
             cx.notify();
         }))
         .w_full()
-        .pb(px(64.));
+        .pb(px(64. * doc_scale));
 
     let virtualize = flow.sections.len() > crate::app::FLOW_VIRTUALIZE_THRESHOLD
         && reader.flow_heights_measured
@@ -676,6 +725,7 @@ fn render_flow(
             &reader.doc,
             palette,
             column_width,
+            doc_scale,
         )];
         for (block_index, block) in first_section.blocks.iter().enumerate() {
             first_blocks.push(render_block(
@@ -686,6 +736,7 @@ fn render_flow(
                 palette,
                 matcher,
                 column_width,
+                doc_scale,
                 reader,
                 cx,
             ));
@@ -694,17 +745,26 @@ fn render_flow(
         scroll = scroll.child(
             div()
                 .id("flow-section-0")
-                .w(px(column_width))
+                .w(px(frame_w))
+                .flex_none()
                 .flex()
                 .flex_col()
-                .pt(px(26.))
-                .child(div().flex().flex_col().children(first_blocks)),
+                .items_center()
+                .pt(px(26. * doc_scale))
+                .child(
+                    div()
+                        .w(px(column_width))
+                        .flex()
+                        .flex_col()
+                        .children(first_blocks),
+                ),
         );
     } else {
         scroll = scroll.child(
             div()
                 .id("flow-section-0")
-                .w(px(column_width))
+                .w(px(frame_w))
+                .flex_none()
                 .h(px(reader.flow_section_heights[0])),
         );
     }
@@ -718,6 +778,8 @@ fn render_flow(
                 palette,
                 matcher,
                 column_width,
+                frame_w,
+                doc_scale,
                 reader,
                 cx,
             ));
@@ -725,19 +787,52 @@ fn render_flow(
             scroll = scroll.child(
                 div()
                     .id(SharedString::from(format!("flow-section-{section_index}")))
-                    .w(px(column_width))
+                    .w(px(frame_w))
+                    .flex_none()
                     .h(px(reader.flow_section_heights[section_index])),
             );
         }
     }
 
-    div()
+    let mut wrapper = div()
+        .relative()
         .flex()
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .child(scroll)
-        .into_any_element()
+        .child(scroll);
+
+    if doc_format == Format::Source {
+        let visible_code_handles: Vec<gpui::ScrollHandle> = reader
+            .code_scrolls
+            .iter()
+            .filter(|&(&(si, _), _)| !virtualize || (si >= vis_start && si <= vis_end))
+            .map(|(_, h)| h.clone())
+            .collect();
+        if !visible_code_handles.is_empty() {
+            let inset_x = ((viewport_width - column_width) * 0.5 + 4.0).max(12.0);
+            wrapper = wrapper.child(crate::ui::scrollbar::horizontal_content_scrollbar(
+                crate::ui::scrollbar::HorizontalScrollTarget::Source {
+                    handles: visible_code_handles,
+                    entity: cx.entity().downgrade(),
+                },
+                reader.hscroll_drag.clone(),
+                *palette,
+                inset_x,
+                blocked,
+            ));
+        }
+    } else if doc_format == Format::Markdown {
+        wrapper = wrapper.child(crate::ui::scrollbar::horizontal_content_scrollbar(
+            crate::ui::scrollbar::HorizontalScrollTarget::Flow(reader.scroll.clone()),
+            reader.hscroll_drag.clone(),
+            *palette,
+            16.0,
+            blocked,
+        ));
+    }
+
+    wrapper.into_any_element()
 }
 
 fn render_doc_header(
@@ -747,6 +842,7 @@ fn render_doc_header(
     doc: &crate::doc::Document,
     palette: &Palette,
     column_width: f32,
+    doc_scale: f32,
 ) -> AnyElement {
     let format = book.map(|book| book.format).unwrap_or(doc.format);
     let facts = match &doc.content {
@@ -755,14 +851,38 @@ fn render_doc_header(
         Content::Fixed(fixed) => plural_pages(fixed.page_count),
         Content::Sheets(sheets) => plural_sheets(sheets.sheets.len()),
     };
+    let badge = if (doc_scale - 1.0).abs() < 0.001 {
+        format_badge(format, false)
+    } else {
+        let color: gpui::Hsla = rgb(format.color()).into();
+        div()
+            .self_start()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(21. * doc_scale))
+            .px(px(8. * doc_scale))
+            .rounded_full()
+            .bg(color)
+            .text_size(px(9.5 * doc_scale))
+            .font_weight(FontWeight::BOLD)
+            .text_color(white())
+            .child(format.badge())
+    };
+    let is_markdown = doc.format == Format::Markdown;
+    let meta_size = if is_markdown { 11.5 } else { 10.5 };
+    let title_size = if is_markdown { 23.0 } else { 34.0 };
+    let title_line = if is_markdown { 29.0 } else { 42.0 };
+    let author_size = if is_markdown { 13.5 } else { 14.5 };
     let mut meta = div()
         .flex()
         .items_center()
-        .gap(px(9.))
-        .child(format_badge(format, false))
+        .gap(px(9. * doc_scale))
+        .child(badge)
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(meta_size * doc_scale))
                 .font_family(ui_font())
                 .text_color(palette.reading_muted)
                 .child(facts),
@@ -770,7 +890,7 @@ fn render_doc_header(
     if let Some(book) = book {
         meta = meta.child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(meta_size * doc_scale))
                 .text_color(palette.reading_muted)
                 .child(format!(
                     "· {}",
@@ -782,29 +902,36 @@ fn render_doc_header(
         .w(px(column_width))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .pb(px(26.))
+        .gap(px((if is_markdown { 8.0 } else { 10.0 }) * doc_scale))
+        .pb(px((if is_markdown { 18.0 } else { 26.0 }) * doc_scale))
         .child(meta)
         .child(
             div()
                 .w_full()
                 .font_family(SERIF)
                 .font_weight(FontWeight::BOLD)
-                .text_size(px(34.))
-                .line_height(px(42.))
+                .text_size(px(title_size * doc_scale))
+                .line_height(px(title_line * doc_scale))
                 .text_color(palette.reading_text)
                 .child(title.to_string()),
         )
         .children((!author.trim().is_empty()).then(|| {
             div()
-                .text_size(px(14.5))
+                .text_size(px(author_size * doc_scale))
                 .text_color(palette.reading_muted)
                 .child(author.to_string())
         }))
-        .child(div().mt(px(6.)).h(px(1.)).w_full().bg(palette.border))
+        .child(
+            div()
+                .mt(px(6. * doc_scale))
+                .h(px((1.0 * doc_scale).max(1.0)))
+                .w_full()
+                .bg(palette.border),
+        )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_section(
     section: &Section,
     section_index: usize,
@@ -812,6 +939,8 @@ fn render_section(
     palette: &Palette,
     matcher: Option<&SearchMatcher>,
     column_width: f32,
+    frame_w: f32,
+    doc_scale: f32,
     reader: &ReaderState,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
@@ -825,17 +954,24 @@ fn render_section(
             palette,
             matcher,
             column_width,
+            doc_scale,
             reader,
             cx,
         ));
     }
     div()
         .id(SharedString::from(format!("flow-section-{section_index}")))
-        .w(px(column_width))
+        .w(px(frame_w))
+        .flex_none()
         .flex()
         .flex_col()
-        .pt(px(34.))
-        .child(div().flex().flex_col().children(blocks))
+        .items_center()
+        .pt(px((if reader.doc.format == Format::Markdown {
+            22.0
+        } else {
+            34.0
+        }) * doc_scale))
+        .child(div().w(px(column_width)).flex().flex_col().children(blocks))
         .into_any_element()
 }
 
@@ -848,12 +984,22 @@ fn render_block(
     palette: &Palette,
     matcher: Option<&SearchMatcher>,
     column_width: f32,
+    doc_scale: f32,
     reader: &ReaderState,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
+    let is_markdown = reader.doc.format == Format::Markdown;
     let family = settings.font_family();
-    let size = settings.font_size;
-    let line = settings.line_px();
+    let size = if is_markdown {
+        crate::app::MARKDOWN_BASE_FONT_SIZE * doc_scale
+    } else {
+        settings.font_size * doc_scale
+    };
+    let line = if is_markdown {
+        size * crate::app::MARKDOWN_LINE_HEIGHT
+    } else {
+        settings.line_px() * doc_scale
+    };
     let key = crate::app::FlowKey {
         section: section_index,
         block: block_index,
@@ -886,11 +1032,20 @@ fn render_block(
 
     match block {
         Block::Heading { level, spans } => {
-            let (heading_size, margin_top, margin_bottom) = match level {
-                1 => (size * 1.55, 16.0, 9.0),
-                2 => (size * 1.3, 14.0, 8.0),
-                3 => (size * 1.14, 12.0, 7.0),
-                _ => (size, 10.0, 6.0),
+            let (heading_size, margin_top, margin_bottom) = if is_markdown {
+                match level {
+                    1 => (size * 1.45, 16.0 * doc_scale, 8.0 * doc_scale),
+                    2 => (size * 1.26, 13.0 * doc_scale, 7.0 * doc_scale),
+                    3 => (size * 1.13, 11.0 * doc_scale, 6.0 * doc_scale),
+                    _ => (size * 1.03, 9.0 * doc_scale, 5.0 * doc_scale),
+                }
+            } else {
+                match level {
+                    1 => (size * 1.55, 16.0 * doc_scale, 9.0 * doc_scale),
+                    2 => (size * 1.3, 14.0 * doc_scale, 8.0 * doc_scale),
+                    3 => (size * 1.14, 12.0 * doc_scale, 7.0 * doc_scale),
+                    _ => (size, 10.0 * doc_scale, 6.0 * doc_scale),
+                }
             };
             div()
                 .w_full()
@@ -933,41 +1088,53 @@ fn render_block(
         Block::Quote { spans } => div()
             .w_full()
             .mb(px(size * 0.8))
-            .pl(px(16.))
-            .border_l_2()
-            .border_color(palette.accent.opacity(0.5))
-            .child(crate::ui::text::selectable_rich_text(
-                SharedString::from(format!("flow-{section_index}-{block_index}")),
-                spans,
-                RichStyle::body(palette, family, size * 0.97, line)
-                    .with_color(palette.reading_muted)
-                    .with_matcher(matcher)
-                    .with_selection(selected.clone()),
-                on_down,
-                on_move,
-                on_up,
-            ))
+            .flex()
+            .items_stretch()
+            .gap(px(14. * doc_scale))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px((2.5 * doc_scale).max(1.0)))
+                    .rounded_full()
+                    .bg(palette.accent.opacity(0.5)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(crate::ui::text::selectable_rich_text(
+                        SharedString::from(format!("flow-{section_index}-{block_index}")),
+                        spans,
+                        RichStyle::body(palette, family, size * 0.97, line)
+                            .with_color(palette.reading_muted)
+                            .with_matcher(matcher)
+                            .with_selection(selected.clone()),
+                        on_down,
+                        on_move,
+                        on_up,
+                    )),
+            )
             .into_any_element(),
         Block::ListItem {
             depth,
             marker,
             spans,
         } => {
-            let marker_width = if marker.is_empty() { 14.0 } else { 24.0 };
-            let indent = (*depth as f32) * 20.0;
+            let marker_width = (if marker.is_empty() { 14.0 } else { 24.0 }) * doc_scale;
+            let indent = (*depth as f32) * 20.0 * doc_scale;
             div()
                 .w_full()
-                .mb(px(5.))
+                .mb(px(5. * doc_scale))
                 .ml(px(indent))
                 .flex()
                 .items_start()
-                .gap(px(7.))
+                .gap(px(7. * doc_scale))
                 .child(
                     div()
                         .flex_none()
                         .w(px(marker_width))
-                        .pt(px(1.))
-                        .text_size(px(size * 0.88))
+                        .pt(px(1. * doc_scale))
+                        .text_size(px(size * if is_markdown { 0.93 } else { 0.88 }))
                         .line_height(px(line))
                         .font_family(family)
                         .text_color(if marker.is_empty() {
@@ -989,27 +1156,46 @@ fn render_block(
                 ))
                 .into_any_element()
         }
-        Block::Code { lang, text, spans } => code_block(
-            SharedString::from(format!("s{section_index}-b{block_index}")),
-            lang.as_deref(),
-            text,
-            spans,
-            (size * 0.69).clamp(10.5, 14.5),
-            palette,
-            matcher,
-            Some(CodeSelection {
-                selected,
-                on_down: Rc::new(on_down),
-                on_move: Rc::new(on_move),
-                on_up: Rc::new(on_up),
-            }),
-        )
-        .into_any_element(),
+        Block::Code { lang, text, spans } => {
+            let code_font_size = if reader.doc.format == Format::Source {
+                settings.code_font_size.clamp(
+                    crate::model::MIN_CODE_FONT_SIZE,
+                    crate::model::MAX_CODE_FONT_SIZE,
+                )
+            } else if is_markdown {
+                size * 0.93
+            } else {
+                (settings.font_size * 0.69).clamp(10.5, 14.5) * doc_scale
+            };
+            code_block(
+                SharedString::from(format!("s{section_index}-b{block_index}")),
+                lang.as_deref(),
+                text,
+                spans,
+                code_font_size,
+                palette,
+                matcher,
+                Some(CodeSelection {
+                    selected,
+                    on_down: Rc::new(on_down),
+                    on_move: Rc::new(on_move),
+                }),
+                CodeBlockOptions {
+                    scale: doc_scale,
+                    scroll_handle: reader
+                        .code_scrolls
+                        .get(&(section_index, block_index))
+                        .cloned(),
+                },
+            )
+            .into_any_element()
+        }
         Block::Table { header, rows } => table_block_with(
             header,
             rows,
             palette,
             column_width,
+            doc_scale,
             |row_index, column, text, header| {
                 const MAX_TABLE_COLUMNS: usize = 64;
                 let sub = 1 + row_index * MAX_TABLE_COLUMNS + column;
@@ -1019,7 +1205,12 @@ fn render_block(
                     sub,
                 };
                 let cell_selected = crate::app::selected_flow_range(reader, cell_key);
-                let style = RichStyle::body(palette, family, size * 0.61, (size * 0.84).max(13.0))
+                let (cell_size, cell_line) = if is_markdown {
+                    (size * 0.93, size * 1.28)
+                } else {
+                    (size * 0.61, (size * 0.84).max(13.0 * doc_scale))
+                };
+                let style = RichStyle::body(palette, family, cell_size, cell_line)
                     .with_color(if header {
                         palette.text
                     } else {
@@ -1027,7 +1218,7 @@ fn render_block(
                     })
                     .with_matcher(matcher)
                     .with_selection(cell_selected);
-                if header {
+                let style = if header {
                     let mut style = style;
                     style.bold_all = true;
                     style
@@ -1060,7 +1251,7 @@ fn render_block(
                 )
             },
         )
-        .mb(px(6.))
+        .mb(px(6. * doc_scale))
         .into_any_element(),
         Block::Image {
             path,
@@ -1074,14 +1265,20 @@ fn render_block(
             *height,
             palette,
             column_width,
+            doc_scale,
         )
         .into_any_element(),
         Block::Rule => div()
             .w_full()
-            .my(px(18.))
+            .my(px(18. * doc_scale))
             .flex()
             .justify_center()
-            .child(div().w(px(64.)).h(px(1.)).bg(palette.border_strong))
+            .child(
+                div()
+                    .w(px(64. * doc_scale))
+                    .h(px((1.0 * doc_scale).max(1.0)))
+                    .bg(palette.border_strong),
+            )
             .into_any_element(),
     }
 }
@@ -1130,6 +1327,48 @@ fn add_page_selection_overlay(
                 .h(px(word.rect.h * display_h))
                 .bg(palette.selection)
                 .opacity(0.55),
+        );
+    }
+    page_el
+}
+
+fn add_page_link_overlay(
+    mut page_el: Div,
+    reader: &ReaderState,
+    page: usize,
+    display_w: f32,
+    display_h: f32,
+    palette: &Palette,
+    cx: &mut Context<IrisApp>,
+) -> Div {
+    let Some(links) = reader.page_links_cache.get(&page) else {
+        return page_el;
+    };
+    for (index, link) in links.iter().enumerate() {
+        let rect = link.rect;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            continue;
+        }
+        let target = link.target.clone();
+        page_el = page_el.child(
+            div()
+                .id(SharedString::from(format!("page-link-{page}-{index}")))
+                .absolute()
+                .left(px(rect.x * display_w))
+                .top(px(rect.y * display_h))
+                .w(px(rect.w * display_w))
+                .h(px(rect.h * display_h))
+                .flex_none()
+                .block_mouse_except_scroll()
+                .cursor_pointer()
+                .hover(|style| style.bg(palette.accent.opacity(0.14)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.activate_link_target(&target, window, cx);
+                    }),
+                ),
         );
     }
     page_el
@@ -1297,6 +1536,7 @@ fn render_fixed_continuous(
                     .border_1()
                     .border_color(palette.border),
             );
+        let page_el = add_page_link_overlay(page_el, reader, page, page_w, page_h, palette, cx);
         let has_words = reader
             .page_words_cache
             .get(&page)
@@ -1515,10 +1755,13 @@ fn render_page_image(
     let page_index = reader.page;
     let scroll_bounds = page_bounds.clone();
     let page: AnyElement = if presentation {
-        page.into_any_element()
+        add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx)
+            .into_any_element()
     } else {
         let page =
             add_page_selection_overlay(page, reader, page_index, display_w, display_h, palette);
+        let page =
+            add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
         let has_words = reader
             .page_words_cache
             .get(&page_index)
@@ -1997,7 +2240,22 @@ fn render_sheets(
         for column in 0..max_cols {
             let cell = row.get(column);
             let text = cell.map(|cell| cell.text.clone()).unwrap_or_default();
+            let link = cell.and_then(|cell| cell.link.clone());
             let numeric = cell.is_some_and(|cell| cell.numeric);
+            let cell_text = if let Some(link) = link {
+                crate::ui::text::rich_text(
+                    &[Span {
+                        text: text.clone(),
+                        link: Some(link),
+                        ..Span::default()
+                    }],
+                    RichStyle::body(palette, MONO, 10.5 * zoom, row_h)
+                        .with_color(palette.reading_text),
+                )
+                .into_any_element()
+            } else {
+                div().child(text.clone()).into_any_element()
+            };
             let highlighted = matcher.is_some_and(|m| m.is_match(&text));
             let selected =
                 selection_bounds.is_some_and(|(row_start, row_end, col_start, col_end, _, _)| {
@@ -2048,14 +2306,14 @@ fn render_sheets(
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.finish_sheet_selection(cx)),
+                        cx.listener(|this, _, window, cx| this.finish_sheet_selection(window, cx)),
                     )
                     .text_color(palette.reading_text)
                     .when(numeric, |style| style.text_right())
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(text),
+                    .child(cell_text),
             );
         }
         grid = grid.child(row_el);
@@ -2145,10 +2403,11 @@ fn render_footer(
     reader: &ReaderState,
     palette: &Palette,
     progress: f32,
-    continuous: bool,
+    settings: &ReaderSettings,
     blocked: bool,
     cx: &mut Context<IrisApp>,
 ) -> Div {
+    let continuous = settings.continuous;
     let mut left = div().flex().items_center().gap(px(5.));
     let mut right = div().flex().items_center().gap(px(6.));
     match &reader.doc.content {
@@ -2318,6 +2577,107 @@ fn render_footer(
                     .truncate()
                     .child(chapter.unwrap_or_else(|| plural_sections(flow.sections.len()))),
             );
+            if reader.doc.format == Format::Markdown {
+                right = right
+                    .child(icon_button(
+                        "zoom-out",
+                        icons::MINUS,
+                        15.0,
+                        palette.text_soft,
+                        palette.hover,
+                        cx.listener(|this, _, window, cx| {
+                            let next = this
+                                .reader
+                                .as_ref()
+                                .map(|reader| reader.zoom - 0.25)
+                                .unwrap_or(1.0);
+                            this.set_reader_zoom(next, Some(window), cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("zoom-reset")
+                            .min_w(px(48.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .font_family(MONO)
+                            .text_color(palette.text_soft)
+                            .hover(|style| style.bg(palette.hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_reader_zoom(1.0, Some(window), cx);
+                            }))
+                            .child(format!("{:.0}%", reader.zoom * 100.0)),
+                    )
+                    .child(icon_button(
+                        "zoom-in",
+                        icons::PLUS,
+                        15.0,
+                        palette.text_soft,
+                        palette.hover,
+                        cx.listener(|this, _, window, cx| {
+                            let next = this
+                                .reader
+                                .as_ref()
+                                .map(|reader| reader.zoom + 0.25)
+                                .unwrap_or(1.0);
+                            this.set_reader_zoom(next, Some(window), cx);
+                        }),
+                    ))
+                    .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(palette.border));
+            } else if reader.doc.format == Format::Source {
+                right = right
+                    .child(icon_button(
+                        "code-font-out",
+                        icons::MINUS,
+                        15.0,
+                        palette.text_soft,
+                        palette.hover,
+                        cx.listener(|this, _, _, cx| {
+                            this.library.settings.decrease_code_font();
+                            this.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("code-font-reset")
+                            .min_w(px(48.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .font_family(MONO)
+                            .text_color(palette.text_soft)
+                            .hover(|style| style.bg(palette.hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library.settings.reset_code_font();
+                                this.save();
+                                cx.notify();
+                            }))
+                            .child(format!("{:.0} px", settings.code_font_size)),
+                    )
+                    .child(icon_button(
+                        "code-font-in",
+                        icons::PLUS,
+                        15.0,
+                        palette.text_soft,
+                        palette.hover,
+                        cx.listener(|this, _, _, cx| {
+                            this.library.settings.increase_code_font();
+                            this.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(palette.border));
+            }
             right = right.child(
                 div()
                     .text_size(px(10.5))

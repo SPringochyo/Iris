@@ -108,13 +108,6 @@ install_desktop_and_icons() {
 
 $RUN_AS install -m 0644 "$TMP_DESKTOP" "$APP_DIR/iris.desktop"
 
-if [ -d "$SCRIPT_DIR/samples" ]; then
-  $RUN_AS rm -rf "$DATA_DIR/samples"
-  $RUN_AS cp -r "$SCRIPT_DIR/samples" "$DATA_DIR/samples"
-  $RUN_AS find "$DATA_DIR/samples" -type d -exec chmod 0755 {} +
-  $RUN_AS find "$DATA_DIR/samples" -type f -exec chmod 0644 {} +
-fi
-
 if command -v update-desktop-database >/dev/null 2>&1; then
   $RUN_AS update-desktop-database -q "$APP_DIR" || true
 fi

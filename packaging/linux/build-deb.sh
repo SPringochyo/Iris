@@ -38,12 +38,6 @@ install -m 0644 "$ROOT_DIR/packaging/iris.svg" "$PKG_ROOT/usr/share/icons/hicolo
 install -m 0644 "$ROOT_DIR/packaging/iris.png" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/iris.png"
 install -m 0644 "$ROOT_DIR/LICENSE" "$PKG_ROOT/usr/share/doc/iris/copyright"
 
-if [ -d "$ROOT_DIR/samples" ]; then
-  cp -r "$ROOT_DIR/samples" "$PKG_ROOT/usr/share/iris/samples"
-  find "$PKG_ROOT/usr/share/iris/samples" -type d -exec chmod 0755 {} +
-  find "$PKG_ROOT/usr/share/iris/samples" -type f -exec chmod 0644 {} +
-fi
-
 SHLIB_DEPS="libc6, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
   SHLIB_WORK="$WORK_DIR/shlib"

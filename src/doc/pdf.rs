@@ -5,7 +5,7 @@
 //! and `pdftoppm` renders cached page PNGs. Rendering and word extraction are
 //! safe to call from GPUI background executors.
 
-use super::{Content, Document, FixedDoc, FixedKind, PageRect, PageWord, TocItem};
+use super::{Content, Document, FixedDoc, FixedKind, PageLink, PageRect, PageWord, TocItem};
 use crate::model::{Format, data_root, stable_id};
 use gpui::RenderImage;
 use quick_xml::Reader;
@@ -503,6 +503,20 @@ pub fn page_words_with_session(
     }
 }
 
+pub fn page_links_with_session(
+    path: &Path,
+    session: Option<&Arc<super::pdfium::PdfSession>>,
+    page: usize,
+) -> Result<Vec<PageLink>, String> {
+    if let Some(session) = session {
+        return session.page_links(page);
+    }
+    if let Ok(session) = super::pdfium::PdfSession::open(path) {
+        return session.page_links(page);
+    }
+    Ok(Vec::new())
+}
+
 fn parse_tsv_words(tsv: &str) -> Vec<PageWord> {
     let mut page_width = 0.0f32;
     let mut page_height = 0.0f32;
@@ -809,35 +823,6 @@ mod tests {
         assert!(parse_outline_xml(xml, 5).is_empty());
     }
 
-    fn poppler_tool_available(bin: &str) -> bool {
-        let mut cmd = Command::new(bin);
-        cmd.arg("-v");
-        !matches!(
-            run_command_output(cmd),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-        )
-    }
-
-    #[test]
-    fn sample_pdf_extracts_nested_outline() {
-        let sample = Path::new("samples/iris-demo.pdf");
-        if !sample.exists() {
-            return;
-        }
-        if !poppler_tool_available("pdfinfo") || !poppler_tool_available("pdftohtml") {
-            eprintln!("skipping sample_pdf_extracts_nested_outline: poppler tools not installed");
-            return;
-        }
-        let doc = load(sample).expect("sample pdf should load");
-        assert!(
-            doc.toc.len() >= 5,
-            "expected nested outline in sample pdf, got {:?}",
-            doc.toc
-        );
-        assert!(doc.toc.iter().any(|item| item.level >= 2));
-        assert!(doc.toc.iter().any(|item| item.level >= 3));
-    }
-
     #[test]
     fn downscale_cover_if_oversized_shrinks_large_png_and_skips_small() {
         let dir = std::env::temp_dir().join(format!(
@@ -861,38 +846,6 @@ mod tests {
 
         // Already bounded: second pass should be a no-op.
         assert!(!downscale_cover_if_oversized(&big, COVER_MAX_DIM));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sample_pdf_cover_stays_within_cover_max_dim() {
-        let sample = Path::new("samples/iris-demo.pdf");
-        if !sample.exists() {
-            return;
-        }
-        if !poppler_tool_available("pdftoppm") {
-            eprintln!(
-                "skipping sample_pdf_cover_stays_within_cover_max_dim: pdftoppm not installed"
-            );
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "iris-sample-cover-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("cover.png");
-        render_scaled_to(sample, 0, COVER_MAX_DIM, &out).expect("render cover");
-        let (w, h) = image::image_dimensions(&out).expect("cover dimensions");
-        assert!(w <= COVER_MAX_DIM && h <= COVER_MAX_DIM, "got {w}x{h}");
-        assert!(
-            w.max(h) == COVER_MAX_DIM,
-            "expected longest edge {COVER_MAX_DIM}, got {w}x{h}"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

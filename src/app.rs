@@ -358,14 +358,19 @@ pub(crate) struct ReaderState {
     pub page_scroll: ScrollHandle,
     pub page_words_cache: BTreeMap<usize, Vec<crate::doc::PageWord>>,
     pub page_words_loading: HashSet<usize>,
+    pub page_links_cache: BTreeMap<usize, Vec<crate::doc::PageLink>>,
+    pub page_links_loading: HashSet<usize>,
     pub page_selection: Option<PageSelection>,
     pub page_selecting: bool,
     pub page_drag_start: Option<Point<gpui::Pixels>>,
     pub page_dragged: bool,
     pub flow_selection: FlowSelection,
-    pub flow_layout_key: Option<(u32, u32, u32, u8)>,
+    pub flow_layout_key: Option<FlowLayoutKey>,
     pub flow_section_heights: Vec<f32>,
     pub flow_heights_measured: bool,
+    pub code_scrolls: BTreeMap<(usize, usize), ScrollHandle>,
+    pub source_scroll_x: f32,
+    pub hscroll_drag: Rc<RefCell<Option<f32>>>,
     pub sheet_selection: Option<SheetSelection>,
     pub wheel_accum: f32,
     pub pending_scroll: Option<f32>,
@@ -398,6 +403,15 @@ pub(crate) struct ReaderState {
     pub presentation_restore_zoom: Option<f32>,
     pub pending_continuous_page: Option<usize>,
     pub continuous_layout: Option<(u32, u32, u32, u32)>,
+    pub pending_flow_link: Option<String>,
+    pub pan: Option<ReaderPan>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReaderPan {
+    pub start: Point<gpui::Pixels>,
+    pub origin: Point<gpui::Pixels>,
+    pub source_x: f32,
 }
 
 impl ReaderState {
@@ -429,6 +443,18 @@ impl ReaderState {
             crate::doc::Content::Flow(_) => 0,
         };
         let toc_collapsed = default_collapsed_toc(&doc.toc, initial_toc_pos);
+        let mut code_scrolls = BTreeMap::new();
+        if doc.format == Format::Source
+            && let crate::doc::Content::Flow(flow) = &doc.content
+        {
+            for (si, section) in flow.sections.iter().enumerate() {
+                for (bi, block) in section.blocks.iter().enumerate() {
+                    if matches!(block, crate::doc::Block::Code { .. }) {
+                        code_scrolls.insert((si, bi), ScrollHandle::new());
+                    }
+                }
+            }
+        }
         Self {
             book_id: book.id,
             doc,
@@ -439,6 +465,8 @@ impl ReaderState {
             page_scroll: ScrollHandle::new(),
             page_words_cache: BTreeMap::new(),
             page_words_loading: HashSet::new(),
+            page_links_cache: BTreeMap::new(),
+            page_links_loading: HashSet::new(),
             page_selection: None,
             page_selecting: false,
             page_drag_start: None,
@@ -447,6 +475,9 @@ impl ReaderState {
             flow_layout_key: None,
             flow_section_heights: Vec::new(),
             flow_heights_measured: false,
+            code_scrolls,
+            source_scroll_x: 0.0,
+            hscroll_drag: Rc::new(RefCell::new(None)),
             sheet_selection: None,
             wheel_accum: 0.0,
             pending_scroll,
@@ -479,6 +510,8 @@ impl ReaderState {
             presentation_restore_zoom: None,
             pending_continuous_page: None,
             continuous_layout: None,
+            pending_flow_link: None,
+            pan: None,
         }
     }
 }
@@ -643,6 +676,68 @@ fn flow_block_len(content: &crate::doc::Content, key: FlowKey) -> Option<usize> 
         }
         _ => None,
     }
+}
+
+fn link_at_spans(spans: &[crate::doc::Span], offset: usize) -> Option<String> {
+    let total: usize = spans.iter().map(|span| span.text.len()).sum();
+    if total == 0 {
+        return None;
+    }
+    let offset = offset.min(total - 1);
+    let mut cursor = 0usize;
+    for span in spans {
+        let end = cursor + span.text.len();
+        if offset >= cursor && offset < end {
+            return span.link.clone();
+        }
+        cursor = end;
+    }
+    None
+}
+
+fn flow_link_at(content: &crate::doc::Content, key: FlowKey, offset: usize) -> Option<String> {
+    if key.sub != 0 {
+        return None;
+    }
+    let crate::doc::Content::Flow(flow) = content else {
+        return None;
+    };
+    let block = flow.sections.get(key.section)?.blocks.get(key.block)?;
+    match block {
+        crate::doc::Block::Heading { spans, .. }
+        | crate::doc::Block::Paragraph { spans }
+        | crate::doc::Block::Quote { spans }
+        | crate::doc::Block::ListItem { spans, .. }
+        | crate::doc::Block::Code { spans, .. } => link_at_spans(spans, offset),
+        crate::doc::Block::Table { .. }
+        | crate::doc::Block::Image { .. }
+        | crate::doc::Block::Rule => None,
+    }
+}
+
+fn has_uri_scheme(href: &str) -> bool {
+    let Some(index) = href.find(':') else {
+        return false;
+    };
+    index > 1
+        && href[..index]
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn find_sheet_for_location(sheets: &crate::doc::SheetDoc, location: &str) -> Option<usize> {
+    let name = location
+        .split_once('!')
+        .map(|(name, _)| name)
+        .unwrap_or(location)
+        .trim()
+        .trim_matches('\'')
+        .replace("''", "'");
+    let lower = name.to_lowercase();
+    sheets
+        .sheets
+        .iter()
+        .position(|sheet| sheet.name.to_lowercase() == lower)
 }
 
 fn push_flow_selection_slice(
@@ -1051,24 +1146,101 @@ fn flow_selection_bounds(
     }
 }
 
-pub(crate) fn flow_column_width(
+pub(crate) const MARKDOWN_BASE_FONT_SIZE: f32 = 14.5;
+pub(crate) const MARKDOWN_LINE_HEIGHT: f32 = 1.55;
+
+pub(crate) type FlowLayoutKey = (u32, u32, u32, u32, u8, u8);
+
+pub(crate) fn base_flow_column_width(
     settings: &crate::model::ReaderSettings,
     viewport_width: f32,
 ) -> f32 {
     settings.text_width.min((viewport_width - 100.0).max(360.0))
 }
 
+pub(crate) fn base_markdown_column_width(viewport_width: f32) -> f32 {
+    let available = (viewport_width - 64.0).max(320.0);
+    (viewport_width * 0.82).clamp(680.0, 1240.0).min(available)
+}
+
+pub(crate) fn flow_column_width(
+    settings: &crate::model::ReaderSettings,
+    format: Format,
+    zoom: f32,
+    viewport_width: f32,
+) -> f32 {
+    match format {
+        Format::Source => (viewport_width * 0.93).max(240.0),
+        Format::Markdown => {
+            let base = base_markdown_column_width(viewport_width);
+            let scale = zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
+            (base * scale).max(200.0)
+        }
+        _ => base_flow_column_width(settings, viewport_width),
+    }
+}
+
 pub(crate) fn flow_layout_key(
     settings: &crate::model::ReaderSettings,
+    format: Format,
+    zoom: f32,
     viewport_width: f32,
-) -> (u32, u32, u32, u8) {
-    let col_w = flow_column_width(settings, viewport_width);
+) -> FlowLayoutKey {
+    let col_w = flow_column_width(settings, format, zoom, viewport_width);
+    let (primary_font, line_ratio) = match format {
+        Format::Source => (
+            settings.code_font_size.clamp(
+                crate::model::MIN_CODE_FONT_SIZE,
+                crate::model::MAX_CODE_FONT_SIZE,
+            ),
+            1.58,
+        ),
+        Format::Markdown => (
+            MARKDOWN_BASE_FONT_SIZE * zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM),
+            MARKDOWN_LINE_HEIGHT,
+        ),
+        _ => (settings.font_size, settings.line_height),
+    };
+    let extra = match format {
+        Format::Markdown => zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM),
+        _ => 1.0,
+    };
     (
         col_w.to_bits(),
-        settings.font_size.to_bits(),
-        settings.line_height.to_bits(),
+        primary_font.to_bits(),
+        extra.to_bits(),
+        line_ratio.to_bits(),
         settings.font as u8,
+        format as u8,
     )
+}
+
+fn source_scroll_max_x(reader: &ReaderState) -> Option<f32> {
+    let visible_range = match &reader.doc.content {
+        crate::doc::Content::Flow(flow) => {
+            let virtualize = flow.sections.len() > FLOW_VIRTUALIZE_THRESHOLD
+                && reader.flow_heights_measured
+                && reader.flow_section_heights.len() == flow.sections.len();
+            virtualize.then(|| {
+                let scroll_y = (-reader.scroll.offset().y.as_f32()).max(0.0);
+                let viewport_h = reader.viewport_size.height.as_f32().max(280.0);
+                flow_visible_window(&reader.flow_section_heights, scroll_y, viewport_h)
+            })
+        }
+        _ => None,
+    };
+    let mut found = false;
+    let mut max_x = 0.0_f32;
+    for (&(section, _), handle) in &reader.code_scrolls {
+        if visible_range.is_some_and(|(start, end)| section < start || section > end) {
+            continue;
+        }
+        if handle.bounds().size.width.as_f32() > 1.0 {
+            found = true;
+            max_x = max_x.max(handle.max_offset().x.as_f32().max(0.0));
+        }
+    }
+    found.then_some(max_x)
 }
 
 pub(crate) fn flow_visible_window(
@@ -2137,12 +2309,19 @@ impl IrisApp {
         if self.library.folders.len() == prev {
             return;
         }
+        let removed = crate::model::remove_folder_books(&mut self.library.books, folder);
+        if removed > 0 {
+            self.mark_library_dirty();
+            self.book_menu = None;
+            self.hovered_book = None;
+        }
         if self.nav == NavSection::Folder && self.folder_root.as_deref() == Some(folder) {
             self.nav = NavSection::All;
             self.folder_root = None;
             self.folder_current = None;
         }
         self.folder_counts_cache = None;
+        self.folder_listing_cache = None;
         self.schedule_save(cx);
         cx.notify();
     }
@@ -2660,7 +2839,8 @@ impl IrisApp {
             let y: f32 = reader.flow_section_heights[..section].iter().sum();
             let max = reader.scroll.max_offset().y;
             if max > px(0.) {
-                reader.scroll.set_offset(point(px(0.), -px(y).min(max)));
+                let x = reader.scroll.offset().x;
+                reader.scroll.set_offset(point(x, -px(y).min(max)));
             }
         }
         reader.scroll.scroll_to_top_of_item(section);
@@ -2679,6 +2859,110 @@ impl IrisApp {
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn jump_to_flow_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) {
+        let normalized =
+            crate::doc::links::normalize_heading_slug(&crate::doc::links::decode_percent(anchor));
+        if normalized.is_empty() {
+            return;
+        }
+        let section = self.reader.as_ref().and_then(|reader| {
+            let crate::doc::Content::Flow(flow) = &reader.doc.content else {
+                return None;
+            };
+            flow.sections
+                .iter()
+                .enumerate()
+                .find_map(|(index, section)| {
+                    let title = section.title.as_ref()?;
+                    (crate::doc::links::normalize_heading_slug(title) == normalized)
+                        .then_some(index)
+                })
+        });
+        if let Some(section) = section {
+            self.jump_to_section(section, cx);
+        }
+    }
+
+    pub(crate) fn activate_link(
+        &mut self,
+        href: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let href = href.trim();
+        if href.is_empty() {
+            return;
+        }
+        if let Some(fragment) = href.strip_prefix('#') {
+            let mut flow_anchor = None;
+            let mut sheet_jump = None;
+            if let Some(reader) = self.reader.as_ref() {
+                match &reader.doc.content {
+                    crate::doc::Content::Flow(_) => flow_anchor = Some(fragment.to_string()),
+                    crate::doc::Content::Sheets(sheets) => {
+                        sheet_jump = find_sheet_for_location(sheets, fragment);
+                    }
+                    crate::doc::Content::Fixed(_) => {}
+                }
+            }
+            if let Some(anchor) = flow_anchor {
+                self.jump_to_flow_anchor(&anchor, cx);
+            }
+            if let Some(sheet) = sheet_jump {
+                self.jump_to_sheet(sheet, cx);
+            }
+            return;
+        }
+        if has_uri_scheme(href) {
+            cx.open_url(href);
+            return;
+        }
+        let base = self.reader.as_ref().and_then(|reader| {
+            self.book_by_id(reader.book_id)
+                .and_then(|book| book.path.parent().map(Path::to_path_buf))
+        });
+        if let Some(base) = base {
+            let without_suffix = href.split(['#', '?']).next().unwrap_or(href);
+            let decoded = crate::doc::links::decode_percent(without_suffix);
+            let candidate = PathBuf::from(decoded);
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else {
+                base.join(candidate)
+            };
+            let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            if resolved.is_file() {
+                if Format::from_path(&resolved) != Format::Unknown || looks_like_text(&resolved) {
+                    self.open_paths(vec![resolved], window, cx);
+                    return;
+                }
+            }
+        }
+        self.toast(
+            tr("Не удалось открыть ссылку", "Could not open link"),
+            true,
+            cx,
+        );
+    }
+
+    pub(crate) fn activate_link_target(
+        &mut self,
+        target: &crate::doc::LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            crate::doc::LinkTarget::Url(url) => {
+                self.clear_text_selection(cx);
+                self.activate_link(url, window, cx);
+            }
+            crate::doc::LinkTarget::Page(page) => {
+                self.clear_text_selection(cx);
+                self.jump_to_page(*page, cx);
+            }
+        }
     }
 
     pub(crate) fn jump_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -2713,6 +2997,7 @@ impl IrisApp {
         reader.page_drag_start = None;
         reader.page_dragged = false;
         reader.flow_selection = FlowSelection::default();
+        reader.pending_flow_link = None;
         self.ensure_page_image(cx);
         self.ensure_page_words(cx);
         self.sync_progress();
@@ -2722,6 +3007,141 @@ impl IrisApp {
 
     fn reader_input_blocked(&self) -> bool {
         self.settings_open || self.reader_panel != ReaderPanel::None || self.book_menu.is_some()
+    }
+
+    pub(crate) fn begin_reader_pan(
+        &mut self,
+        position: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reader_input_blocked() {
+            return;
+        }
+        let fixed_continuous = self.is_continuous()
+            && self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| matches!(reader.doc.content, crate::doc::Content::Fixed(_)));
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let origin = match &reader.doc.content {
+            crate::doc::Content::Flow(_) => reader.scroll.offset(),
+            crate::doc::Content::Fixed(_) => {
+                if fixed_continuous {
+                    reader.scroll.offset()
+                } else {
+                    reader.page_scroll.offset()
+                }
+            }
+            crate::doc::Content::Sheets(_) => reader.sheet_scroll.offset(),
+        };
+        reader.pan = Some(ReaderPan {
+            start: position,
+            origin,
+            source_x: reader.source_scroll_x,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_reader_pan(
+        &mut self,
+        position: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reader_input_blocked() {
+            if let Some(reader) = self.reader.as_mut() {
+                reader.pan = None;
+            }
+            cx.notify();
+            return;
+        }
+        let fixed_continuous = self.is_continuous()
+            && self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| matches!(reader.doc.content, crate::doc::Content::Fixed(_)));
+        let fixed_single = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| matches!(reader.doc.content, crate::doc::Content::Fixed(_)))
+            && !fixed_continuous;
+        let mut source_new_x = None;
+        let mut source_new_y = 0.0_f32;
+        {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let Some(pan) = reader.pan else {
+                return;
+            };
+            let dx = (position.x - pan.start.x).as_f32();
+            let dy = (position.y - pan.start.y).as_f32();
+            match &reader.doc.content {
+                crate::doc::Content::Flow(_) => {
+                    if reader.doc.format == Format::Source {
+                        let max_x = source_scroll_max_x(reader).unwrap_or(0.0);
+                        source_new_x = Some((pan.source_x - dx).clamp(0.0, max_x));
+                        let max_y = reader.scroll.max_offset().y.as_f32().max(0.0);
+                        source_new_y = (pan.origin.y.as_f32() + dy).clamp(-max_y, 0.0);
+                    } else {
+                        let max = reader.scroll.max_offset();
+                        let x = (pan.origin.x.as_f32() + dx).clamp(-max.x.as_f32().max(0.0), 0.0);
+                        let y = (pan.origin.y.as_f32() + dy).clamp(-max.y.as_f32().max(0.0), 0.0);
+                        reader.scroll.set_offset(point(gpui::px(x), gpui::px(y)));
+                    }
+                }
+                crate::doc::Content::Fixed(_) => {
+                    if fixed_continuous {
+                        let max = reader.scroll.max_offset();
+                        let x = (pan.origin.x.as_f32() + dx).clamp(-max.x.as_f32().max(0.0), 0.0);
+                        let y = (pan.origin.y.as_f32() + dy).clamp(-max.y.as_f32().max(0.0), 0.0);
+                        reader.scroll.set_offset(point(gpui::px(x), gpui::px(y)));
+                    } else {
+                        let max = reader.page_scroll.max_offset();
+                        let x = (pan.origin.x.as_f32() + dx).clamp(-max.x.as_f32().max(0.0), 0.0);
+                        let y = (pan.origin.y.as_f32() + dy).clamp(-max.y.as_f32().max(0.0), 0.0);
+                        reader
+                            .page_scroll
+                            .set_offset(point(gpui::px(x), gpui::px(y)));
+                    }
+                }
+                crate::doc::Content::Sheets(_) => {
+                    let max = reader.sheet_scroll.max_offset();
+                    let x = (pan.origin.x.as_f32() + dx).clamp(-max.x.as_f32().max(0.0), 0.0);
+                    let y = (pan.origin.y.as_f32() + dy).clamp(-max.y.as_f32().max(0.0), 0.0);
+                    reader
+                        .sheet_scroll
+                        .set_offset(point(gpui::px(x), gpui::px(y)));
+                }
+            }
+        }
+        if let Some(new_x) = source_new_x {
+            self.set_source_scroll_x(new_x);
+            if let Some(reader) = self.reader.as_mut() {
+                let x = reader.scroll.offset().x;
+                reader.scroll.set_offset(point(x, gpui::px(source_new_y)));
+            }
+        }
+        if fixed_continuous {
+            self.sync_continuous_page(window, cx);
+        } else if fixed_single {
+            self.ensure_page_image(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_reader_pan(&mut self, cx: &mut Context<Self>) {
+        let had = if let Some(reader) = self.reader.as_mut() {
+            reader.pan.take().is_some()
+        } else {
+            false
+        };
+        if had {
+            self.sync_progress();
+            cx.notify();
+        }
     }
 
     pub(crate) fn ensure_page_words(&mut self, cx: &mut Context<Self>) {
@@ -2813,6 +3233,101 @@ impl IrisApp {
                                 .max_by_key(|&p| p.abs_diff(reader.page));
                             if let Some(evict) = evict {
                                 reader.page_words_cache.remove(&evict);
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        drop(result);
+                        trim_allocator_heap();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn ensure_page_links(&mut self, cx: &mut Context<Self>) {
+        self.ensure_page_links_for(None, cx);
+    }
+
+    fn ensure_page_links_for(&mut self, extra_page: Option<usize>, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_ref() else {
+            return;
+        };
+        let fixed = match &reader.doc.content {
+            crate::doc::Content::Fixed(fixed) => fixed.clone(),
+            _ => return,
+        };
+        if fixed.kind == crate::doc::FixedKind::Slides || fixed.page_count == 0 {
+            return;
+        }
+        let Some(book) = self.book_by_id(reader.book_id) else {
+            return;
+        };
+        let book_id = reader.book_id;
+        let current = reader.page.min(fixed.page_count.saturating_sub(1));
+        let book_path = book.path.clone();
+
+        let mut targets = vec![current];
+        if let Some(extra) = extra_page
+            && extra < fixed.page_count
+            && extra != current
+        {
+            targets.push(extra);
+        }
+        if self.is_continuous() {
+            let window_start = current.saturating_sub(1);
+            let window_end = (current + 2).min(fixed.page_count);
+            for page in window_start..window_end {
+                if !targets.contains(&page) {
+                    targets.push(page);
+                }
+            }
+        }
+
+        let mut to_load = Vec::new();
+        if let Some(reader) = self.reader.as_mut() {
+            for page in targets {
+                if !reader.page_links_cache.contains_key(&page)
+                    && reader.page_links_loading.insert(page)
+                {
+                    to_load.push(page);
+                }
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+
+        for page in to_load {
+            let book_path = book_path.clone();
+            let fixed = fixed.clone();
+            let task = cx.background_spawn(async move {
+                crate::doc::load_page_links(&book_path, &fixed, page)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |app, cx| {
+                    if let Some(reader) = app.reader.as_mut()
+                        && reader.book_id == book_id
+                    {
+                        reader.page_links_loading.remove(&page);
+                        reader
+                            .page_links_cache
+                            .insert(page, result.unwrap_or_default());
+                        const MAX_CACHED_LINK_PAGES: usize = 12;
+                        while reader.page_links_cache.len() > MAX_CACHED_LINK_PAGES {
+                            let evict = reader
+                                .page_links_cache
+                                .keys()
+                                .copied()
+                                .filter(|&p| p != reader.page)
+                                .max_by_key(|&p| p.abs_diff(reader.page));
+                            if let Some(evict) = evict {
+                                reader.page_links_cache.remove(&evict);
                             } else {
                                 break;
                             }
@@ -3098,6 +3613,7 @@ impl IrisApp {
         };
         let offset = offset.min(text_len);
         let point = FlowPoint { key, offset };
+        let link = flow_link_at(&reader.doc.content, key, offset);
         reader.page_selection = None;
         reader.page_selecting = false;
         reader.page_drag_start = None;
@@ -3108,6 +3624,7 @@ impl IrisApp {
             focus: Some(point),
             dragging: true,
         };
+        reader.pending_flow_link = link;
         cx.notify();
     }
 
@@ -3126,6 +3643,7 @@ impl IrisApp {
         let Some(text_len) = flow_block_len(&reader.doc.content, key) else {
             return;
         };
+        reader.pending_flow_link = None;
         if !reader.flow_selection.dragging {
             return;
         }
@@ -3144,6 +3662,7 @@ impl IrisApp {
             && reader.flow_selection.dragging
         {
             reader.flow_selection.dragging = false;
+            reader.pending_flow_link = None;
             if reader.flow_selection.anchor == reader.flow_selection.focus {
                 reader.flow_selection = FlowSelection::default();
             }
@@ -3195,6 +3714,7 @@ impl IrisApp {
         reader.page_drag_start = None;
         reader.page_dragged = false;
         reader.sheet_selection = None;
+        reader.pending_flow_link = None;
         reader.flow_selection = FlowSelection {
             anchor: Some(start),
             focus: Some(end),
@@ -3215,38 +3735,47 @@ impl IrisApp {
         reader.page_drag_start = None;
         reader.page_dragged = false;
         reader.flow_selection = FlowSelection::default();
+        reader.pending_flow_link = None;
         reader.sheet_selection = None;
         cx.notify();
     }
 
-    pub(crate) fn finish_all_selections(&mut self, cx: &mut Context<Self>) {
-        let Some(reader) = self.reader.as_mut() else {
-            return;
-        };
+    pub(crate) fn finish_all_selections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
-        if reader.page_selecting {
-            reader.page_selecting = false;
-            reader.page_drag_start = None;
-            if !reader.page_dragged {
-                reader.page_selection = None;
+        let mut open_link = None;
+        if let Some(reader) = self.reader.as_mut() {
+            if reader.page_selecting {
+                reader.page_selecting = false;
+                reader.page_drag_start = None;
+                if !reader.page_dragged {
+                    reader.page_selection = None;
+                }
+                changed = true;
             }
-            changed = true;
-        }
-        if reader.flow_selection.dragging {
-            reader.flow_selection.dragging = false;
-            if reader.flow_selection.anchor == reader.flow_selection.focus {
-                reader.flow_selection = FlowSelection::default();
+            if reader.flow_selection.dragging {
+                reader.flow_selection.dragging = false;
+                let click = reader.flow_selection.anchor.is_some()
+                    && reader.flow_selection.anchor == reader.flow_selection.focus;
+                if click {
+                    open_link = reader.pending_flow_link.take();
+                    reader.flow_selection = FlowSelection::default();
+                } else {
+                    reader.pending_flow_link = None;
+                }
+                changed = true;
             }
-            changed = true;
-        }
-        if let Some(selection) = reader.sheet_selection.as_mut()
-            && selection.dragging
-        {
-            selection.dragging = false;
-            changed = true;
+            if let Some(selection) = reader.sheet_selection.as_mut()
+                && selection.dragging
+            {
+                selection.dragging = false;
+                changed = true;
+            }
         }
         if changed {
             cx.notify();
+        }
+        if let Some(href) = open_link {
+            self.activate_link(&href, window, cx);
         }
     }
 
@@ -3277,6 +3806,7 @@ impl IrisApp {
         reader.page_drag_start = None;
         reader.page_dragged = false;
         reader.flow_selection = FlowSelection::default();
+        reader.pending_flow_link = None;
         cx.notify();
     }
 
@@ -3301,13 +3831,35 @@ impl IrisApp {
         }
     }
 
-    pub(crate) fn finish_sheet_selection(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn finish_sheet_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.reader.as_ref().and_then(|reader| {
+            let selection = reader.sheet_selection?;
+            if !selection.dragging || selection.anchor != selection.focus {
+                return None;
+            }
+            let crate::doc::Content::Sheets(sheets) = &reader.doc.content else {
+                return None;
+            };
+            let sheet = sheets.sheets.get(reader.sheet_index)?;
+            let cell = sheet
+                .rows
+                .get(selection.anchor.row)?
+                .get(selection.anchor.col)?;
+            cell.link.clone()
+        });
+        let mut changed = false;
         if let Some(reader) = self.reader.as_mut()
             && let Some(selection) = reader.sheet_selection.as_mut()
             && selection.dragging
         {
             selection.dragging = false;
+            changed = true;
+        }
+        if changed {
             cx.notify();
+        }
+        if let Some(link) = link {
+            self.activate_link(&link, window, cx);
         }
     }
 
@@ -3412,6 +3964,7 @@ impl IrisApp {
         reader.sheet_index = sheet.min(sheets.sheets.len().saturating_sub(1));
         reader.toc_hint = None;
         reader.sheet_selection = None;
+        reader.pending_flow_link = None;
         reader.sheet_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -3562,8 +4115,9 @@ impl IrisApp {
             if let Some(reader) = self.reader.as_mut() {
                 let max = reader.scroll.max_offset().y;
                 if max > px(0.) {
+                    let x = reader.scroll.offset().x;
                     let y = -max * bookmark.fraction.clamp(0.0, 1.0);
-                    reader.scroll.set_offset(point(px(0.), y));
+                    reader.scroll.set_offset(point(x, y));
                 }
             }
         }
@@ -3731,30 +4285,6 @@ impl IrisApp {
         if let Some(id) = target {
             self.open_book(id, window, cx);
         }
-    }
-
-    pub(crate) fn load_demo_shelf(&mut self, cx: &mut Context<Self>) {
-        let Some(folder) = crate::model::samples_dir() else {
-            self.toast(
-                tr("Папка samples не найдена", "Samples folder was not found"),
-                true,
-                cx,
-            );
-            return;
-        };
-        let files = scan_folder(&folder, 5000);
-        if files.is_empty() {
-            self.toast(
-                tr(
-                    "В демонстрационной папке нет поддерживаемых файлов",
-                    "The samples folder has no supported files",
-                ),
-                true,
-                cx,
-            );
-            return;
-        }
-        self.import_paths_with_folders(files, &[folder], true, cx);
     }
 
     pub(crate) fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -4037,8 +4567,86 @@ impl IrisApp {
         trim_allocator_heap();
     }
 
+    pub(crate) fn set_source_scroll_x(&mut self, next_x: f32) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let clamped = match source_scroll_max_x(reader) {
+            Some(max_x) if max_x > 0.5 => next_x.clamp(0.0, max_x),
+            Some(_) => 0.0,
+            None => next_x.max(0.0),
+        };
+        reader.source_scroll_x = clamped;
+        for handle in reader.code_scrolls.values() {
+            let y = handle.offset().y;
+            if handle.bounds().size.width.as_f32() > 1.0 {
+                let limit = handle.max_offset().x.as_f32().max(0.0);
+                handle.set_offset(point(gpui::px(-(clamped.min(limit))), y));
+            } else {
+                handle.set_offset(point(gpui::px(-clamped), y));
+            }
+        }
+    }
+
+    pub(crate) fn sync_source_code_scrolls(&mut self) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.doc.format != Format::Source {
+            return;
+        }
+        let crate::doc::Content::Flow(flow) = &reader.doc.content else {
+            return;
+        };
+        let virtualize = flow.sections.len() > FLOW_VIRTUALIZE_THRESHOLD
+            && reader.flow_heights_measured
+            && reader.flow_section_heights.len() == flow.sections.len();
+        let (vis_start, vis_end) = if virtualize {
+            let scroll_y = (-reader.scroll.offset().y.as_f32()).max(0.0);
+            let viewport_h = reader.viewport_size.height.as_f32().max(280.0);
+            flow_visible_window(&reader.flow_section_heights, scroll_y, viewport_h)
+        } else {
+            (0, flow.sections.len().saturating_sub(1))
+        };
+        let mut any_laid_out = false;
+        let mut visible_max_x = 0.0_f32;
+        for (&(si, _), handle) in &reader.code_scrolls {
+            if si >= vis_start && si <= vis_end && handle.bounds().size.width.as_f32() > 1.0 {
+                any_laid_out = true;
+                visible_max_x = visible_max_x.max(handle.max_offset().x.as_f32().max(0.0));
+            }
+        }
+        if !any_laid_out {
+            return;
+        }
+        reader.source_scroll_x = reader.source_scroll_x.clamp(0.0, visible_max_x);
+        let target_x = reader.source_scroll_x;
+        for handle in reader.code_scrolls.values() {
+            let y = handle.offset().y;
+            if handle.bounds().size.width.as_f32() > 1.0 {
+                let limit = handle.max_offset().x.as_f32().max(0.0);
+                let desired = -(target_x.min(limit));
+                if (handle.offset().x.as_f32() - desired).abs() > 0.25 {
+                    handle.set_offset(point(gpui::px(desired), y));
+                }
+            } else {
+                let desired = -target_x;
+                if (handle.offset().x.as_f32() - desired).abs() > 0.25 {
+                    handle.set_offset(point(gpui::px(desired), y));
+                }
+            }
+        }
+    }
+
     pub(crate) fn sync_flow_section_heights(&mut self, viewport_width: f32) {
-        let layout_key = flow_layout_key(&self.library.settings, viewport_width);
+        let Some((format, zoom)) = self
+            .reader
+            .as_ref()
+            .map(|reader| (reader.doc.format, reader.zoom))
+        else {
+            return;
+        };
+        let layout_key = flow_layout_key(&self.library.settings, format, zoom, viewport_width);
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -4933,6 +5541,62 @@ impl IrisApp {
         if let Some(reader) = self.reader.as_mut() {
             reader.zoom = new_zoom;
             reader.image_error = None;
+            if fixed.is_none()
+                && matches!(reader.doc.content, crate::doc::Content::Flow(_))
+                && reader.doc.format == Format::Markdown
+            {
+                let old_scale = old_zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
+                let new_scale = new_zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
+                if let Some(window) = window {
+                    let viewport = window.viewport_size();
+                    let sf = window.scale_factor().clamp(1.0, 4.0);
+                    let ui_scale = crate::ui::metrics::scale();
+                    let viewport_w = viewport.width.as_f32().max(320.0);
+                    let scroll_h = (viewport.height.as_f32() - 110.0 * ui_scale).max(280.0);
+                    let base_col = base_markdown_column_width(viewport_w);
+                    let old_col = (base_col * old_scale).max(200.0);
+                    let new_col = (base_col * new_scale).max(200.0);
+                    let old_frame_w = Self::snap_centered_frame_dim(
+                        viewport_w,
+                        old_col + 48.0 * old_scale,
+                        old_col,
+                        sf,
+                    );
+                    let new_frame_w = Self::snap_centered_frame_dim(
+                        viewport_w,
+                        new_col + 48.0 * new_scale,
+                        new_col,
+                        sf,
+                    );
+                    let old_offset = reader.scroll.offset();
+                    let old_y = (-old_offset.y.as_f32()).max(0.0);
+                    let center_y = old_y + scroll_h * 0.5;
+                    let new_y = Self::snap_to_device_pixel(
+                        (center_y * (new_scale / old_scale) - scroll_h * 0.5).max(0.0),
+                        sf,
+                    );
+                    let max_x = (new_frame_w - viewport_w).max(0.0);
+                    let new_x = if max_x <= 0.0 {
+                        0.0
+                    } else if old_frame_w <= viewport_w + 0.5 {
+                        Self::snap_to_device_pixel(max_x * 0.5, sf).clamp(0.0, max_x)
+                    } else {
+                        let old_x = (-old_offset.x.as_f32()).max(0.0);
+                        let center_x = old_x + viewport_w * 0.5;
+                        Self::snap_to_device_pixel(
+                            center_x * (new_frame_w / old_frame_w) - viewport_w * 0.5,
+                            sf,
+                        )
+                        .clamp(0.0, max_x)
+                    };
+                    reader
+                        .scroll
+                        .set_offset(point(gpui::px(-new_x), gpui::px(-new_y)));
+                }
+                reader.flow_layout_key = None;
+                reader.flow_section_heights.clear();
+                reader.flow_heights_measured = false;
+            }
             if let (Some(fixed), Some(window)) = (fixed.as_ref(), window) {
                 let viewport = window.viewport_size();
                 let sf = window.scale_factor().clamp(1.0, 4.0);
@@ -5044,23 +5708,36 @@ impl IrisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let delta = event.delta.pixel_delta(gpui::px(40.)).y.as_f32();
+        let delta_px = event.delta.pixel_delta(gpui::px(40.));
+        let dx = delta_px.x.as_f32();
+        let delta = delta_px.y.as_f32();
         if self.settings_open || self.reader_panel != ReaderPanel::None || self.reader.is_none() {
             return false;
         }
-        if delta == 0.0 {
+        if delta == 0.0 && dx == 0.0 {
             return false;
         }
         if event.modifiers.control {
+            if delta == 0.0 {
+                return false;
+            }
             let zoom_in = delta > 0.0;
-            let is_flow = self
-                .reader
-                .as_ref()
-                .is_some_and(|reader| matches!(reader.doc.content, crate::doc::Content::Flow(_)));
-            if is_flow {
+            let flow_format = self.reader.as_ref().and_then(|reader| {
+                matches!(reader.doc.content, crate::doc::Content::Flow(_))
+                    .then_some(reader.doc.format)
+            });
+            if let Some(format) = flow_format
+                && format != Format::Markdown
+            {
                 {
                     let settings = &mut self.library.settings;
-                    if zoom_in {
+                    if format == Format::Source {
+                        if zoom_in {
+                            settings.increase_code_font();
+                        } else {
+                            settings.decrease_code_font();
+                        }
+                    } else if zoom_in {
                         settings.increase_font();
                     } else {
                         settings.decrease_font();
@@ -5085,11 +5762,37 @@ impl IrisApp {
             return false;
         };
         if matches!(reader.doc.content, crate::doc::Content::Flow(_)) {
+            let horizontal = event.modifiers.shift || dx.abs() > delta.abs() || delta == 0.0;
+            if horizontal {
+                let h_delta = (if dx != 0.0 { dx } else { delta }).clamp(-160.0, 160.0);
+                if reader.doc.format == Format::Source {
+                    let max_x = source_scroll_max_x(reader).unwrap_or(0.0);
+                    let next_x = if max_x > 0.5 && h_delta != 0.0 {
+                        Some((reader.source_scroll_x - h_delta).clamp(0.0, max_x))
+                    } else {
+                        None
+                    };
+                    if let Some(next_x) = next_x {
+                        self.set_source_scroll_x(next_x);
+                        cx.notify();
+                    }
+                    return true;
+                }
+                let max_x = reader.scroll.max_offset().x;
+                if max_x > px(0.5) && h_delta != 0.0 {
+                    let offset = reader.scroll.offset();
+                    let next_x = (offset.x + px(h_delta)).clamp(-max_x, px(0.));
+                    reader.scroll.set_offset(point(next_x, offset.y));
+                    cx.notify();
+                    return true;
+                }
+                return false;
+            }
             let dy = delta.clamp(-160.0, 160.0);
             let max = reader.scroll.max_offset().y;
-            let offset = reader.scroll.offset().y;
-            let next = (offset + px(dy)).clamp(-max, px(0.));
-            reader.scroll.set_offset(point(px(0.), next));
+            let offset = reader.scroll.offset();
+            let next = (offset.y + px(dy)).clamp(-max, px(0.));
+            reader.scroll.set_offset(point(offset.x, next));
             cx.notify();
             return true;
         }
@@ -5292,6 +5995,12 @@ impl IrisApp {
             return;
         }
         if key == "escape" {
+            if let Some(reader) = self.reader.as_mut()
+                && reader.pan.take().is_some()
+            {
+                cx.notify();
+                return;
+            }
             if self.is_presentation() {
                 self.exit_presentation(window, cx);
                 return;
@@ -5337,6 +6046,56 @@ impl IrisApp {
         }
         if self.book_menu.is_some() {
             return;
+        }
+
+        if mods.control && !mods.alt && !mods.platform {
+            let zoom_action = match key {
+                "=" | "+" => Some(1),
+                "-" | "_" => Some(-1),
+                "0" => Some(0),
+                _ => None,
+            };
+            if let Some(action) = zoom_action {
+                let flow_format = self.reader.as_ref().and_then(|reader| {
+                    matches!(reader.doc.content, crate::doc::Content::Flow(_))
+                        .then_some(reader.doc.format)
+                });
+                match flow_format {
+                    Some(Format::Source) => {
+                        match action {
+                            1 => self.library.settings.increase_code_font(),
+                            -1 => self.library.settings.decrease_code_font(),
+                            _ => self.library.settings.reset_code_font(),
+                        }
+                        self.save();
+                        cx.notify();
+                        return;
+                    }
+                    Some(format) if format != Format::Markdown => {
+                        match action {
+                            1 => self.library.settings.increase_font(),
+                            -1 => self.library.settings.decrease_font(),
+                            _ => self.library.settings.font_size = 19.0,
+                        }
+                        self.save();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        let next_zoom = self
+                            .reader
+                            .as_ref()
+                            .map(|reader| match action {
+                                1 => reader.zoom * 1.15,
+                                -1 => reader.zoom * 0.85,
+                                _ => 1.0,
+                            })
+                            .unwrap_or(1.0);
+                        self.set_reader_zoom(next_zoom, Some(window), cx);
+                        return;
+                    }
+                }
+            }
         }
 
         let Some(reader) = self.reader.as_mut() else {
@@ -5404,29 +6163,45 @@ impl IrisApp {
         if matches!(reader.doc.content, crate::doc::Content::Flow(_)) {
             let step = (window.viewport_size().height.as_f32() * 0.8).max(220.0);
             let max = reader.scroll.max_offset().y;
-            let offset = reader.scroll.offset().y;
+            let offset = reader.scroll.offset();
+            let is_source = reader.doc.format == Format::Source;
             match key {
                 "pagedown" | "space" | " " => {
                     reader
                         .scroll
-                        .set_offset(point(px(0.), (offset - px(step)).max(-max)));
+                        .set_offset(point(offset.x, (offset.y - px(step)).max(-max)));
                     cx.notify();
                 }
                 "pageup" => {
                     reader
                         .scroll
-                        .set_offset(point(px(0.), (offset + px(step)).min(px(0.))));
+                        .set_offset(point(offset.x, (offset.y + px(step)).min(px(0.))));
                     cx.notify();
                 }
                 "home" => {
-                    reader.scroll.set_offset(point(px(0.), px(0.)));
+                    reader.scroll.set_offset(point(offset.x, px(0.)));
                     cx.notify();
                 }
                 "end" => {
                     reader
                         .scroll
-                        .set_offset(point(px(0.), -reader.scroll.max_offset().y));
+                        .set_offset(point(offset.x, -reader.scroll.max_offset().y));
                     cx.notify();
+                }
+                "left" | "right" => {
+                    let delta = if key == "right" { 80.0 } else { -80.0 };
+                    if is_source {
+                        let next_x = reader.source_scroll_x + delta;
+                        self.set_source_scroll_x(next_x);
+                        cx.notify();
+                    } else {
+                        let max_x = reader.scroll.max_offset().x;
+                        if max_x > px(0.5) {
+                            let next_x = (offset.x - px(delta)).clamp(-max_x, px(0.));
+                            reader.scroll.set_offset(point(next_x, offset.y));
+                            cx.notify();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -5471,7 +6246,7 @@ impl IrisApp {
 
     pub(crate) fn render_empty_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
-        let mut root = div()
+        let root = div()
             .flex()
             .flex_col()
             .items_center()
@@ -5546,25 +6321,6 @@ impl IrisApp {
                         "…or drop files anywhere in this window",
                     )),
             );
-        if crate::model::samples_dir().is_some() {
-            root = root.child(
-                div()
-                    .id("load-demo-shelf")
-                    .mt(px(14.))
-                    .px(px(9.))
-                    .py(px(5.))
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .text_color(palette.accent)
-                    .hover(|style| style.bg(palette.accent_soft))
-                    .on_click(cx.listener(|this, _, _, cx| this.load_demo_shelf(cx)))
-                    .child(tr(
-                        "Или откройте демонстрационную полку →",
-                        "Or open the demo shelf →",
-                    )),
-            );
-        }
         root
     }
 }
@@ -6741,5 +7497,36 @@ mod tests {
         );
         assert_eq!(search_view.books.as_slice(), &[2]);
         assert!(search_view.subdirs.is_empty());
+    }
+
+    #[test]
+    fn flow_column_width_scales_markdown_and_uses_93_percent_for_source() {
+        let mut settings = crate::model::ReaderSettings::default();
+        let viewport = 1400.0;
+
+        // Markdown uses a wider base column and scales the entire document width proportionally.
+        let md_100 = flow_column_width(&settings, Format::Markdown, 1.0, viewport);
+        let md_150 = flow_column_width(&settings, Format::Markdown, 1.5, viewport);
+        let md_075 = flow_column_width(&settings, Format::Markdown, 0.75, viewport);
+        assert!(md_100 > 1000.0);
+        assert!((md_100 - viewport * 0.82).abs() < 0.01);
+        assert!((md_150 - md_100 * 1.5).abs() < 0.01);
+        assert!((md_075 - md_100 * 0.75).abs() < 0.01);
+
+        // Source code always uses 93% of viewport width regardless of zoom/text_width.
+        let src_w = flow_column_width(&settings, Format::Source, 1.0, viewport);
+        assert!((src_w - viewport * 0.93).abs() < 0.01);
+        let src_w_small = flow_column_width(&settings, Format::Source, 1.0, 900.0);
+        assert!((src_w_small - 900.0 * 0.93).abs() < 0.01);
+
+        // Layout key changes whenever Markdown zoom or Source code font size changes.
+        let md_k1 = flow_layout_key(&settings, Format::Markdown, 1.0, viewport);
+        let md_k2 = flow_layout_key(&settings, Format::Markdown, 1.25, viewport);
+        assert_ne!(md_k1, md_k2);
+
+        let src_k1 = flow_layout_key(&settings, Format::Source, 1.0, viewport);
+        settings.increase_code_font();
+        let src_k2 = flow_layout_key(&settings, Format::Source, 1.0, viewport);
+        assert_ne!(src_k1, src_k2);
     }
 }
