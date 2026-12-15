@@ -1,8 +1,7 @@
 [Desktop Entry]
-Version=1.0
+Version=0.1.1
 Type=Application
 Name=Iris
-Name[ru]=Ирис
 GenericName=Document Reader
 GenericName[ru]=Читалка документов
 Comment=Desktop reader for PDF, DjVu, Markdown, DOCX, PPTX, XLSX, TXT and source code
