@@ -17,7 +17,7 @@ use crate::app::{
     library_title, plural_books,
 };
 use crate::i18n::{current, tr};
-use crate::model::{Book, Format, SortMode, ViewMode, human_size_for, relative_time_for};
+use crate::model::{Format, SortMode, ViewMode, human_size_for, relative_time_for};
 use crate::theme::{MONO, Palette, SERIF, ui_font};
 use crate::ui::{
     ButtonKind, action_button, avatar, book_cover, divider, format_badge, icon_button, icons,
@@ -393,6 +393,7 @@ fn sidebar_folder_button(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_main(
     app: &mut IrisApp,
     stats: LibraryStats,
@@ -2042,21 +2043,19 @@ fn render_formats(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>) -
     ];
     let mut format_counts: Vec<(Format, usize, u64)> = Vec::new();
     for format in ORDER {
-        let books: Vec<&Book> = app
-            .library
-            .books
-            .iter()
-            .filter(|book| book.format == format)
-            .collect();
-        if !books.is_empty() {
-            format_counts.push((
-                format,
-                books.len(),
-                books.iter().map(|book| book.size).sum(),
-            ));
+        let mut count = 0usize;
+        let mut size = 0u64;
+        for book in &app.library.books {
+            if book.format == format {
+                count += 1;
+                size += book.size;
+            }
+        }
+        if count > 0 {
+            format_counts.push((format, count, size));
         }
     }
-    format_counts.sort_by(|a, b| b.1.cmp(&a.1));
+    format_counts.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
     let mut grid = div()
         .flex()

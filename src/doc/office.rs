@@ -8,7 +8,7 @@
 use super::xml::{self, XmlNode};
 use super::{
     Block, BookProbe, Content, Document, FixedDoc, FixedKind, FlowDoc, Section, Sheet, SheetCell,
-    SheetDoc, Slide, Span, TocItem, finish_flow, make_search_text_flow, spans_text, start_section,
+    SheetDoc, Slide, Span, TocItem, finish_flow, spans_have_text, spans_text, start_section,
 };
 use crate::model::{Format, data_root, stable_id};
 use std::collections::HashMap;
@@ -115,7 +115,6 @@ pub fn load_docx(path: &Path) -> Result<Document, String> {
     let (mut flow, first_h1, style_title) = assembler.finish();
     super::links::annotate_flow_bare_urls(&mut flow);
     let toc = flow.toc.clone();
-    let search_text = make_search_text_flow(&flow);
     let title = core_title
         .or(style_title)
         .or(first_h1)
@@ -128,7 +127,7 @@ pub fn load_docx(path: &Path) -> Result<Document, String> {
         format: Format::Docx,
         content: Content::Flow(flow),
         toc,
-        search_text,
+        search_text: Vec::new(),
     })
 }
 
@@ -167,21 +166,21 @@ impl FlowAssembler {
     }
 
     fn push_paragraph(&mut self, spans: Vec<Span>) {
-        if spans_text(&spans).trim().is_empty() {
+        if !spans_have_text(&spans) {
             return;
         }
         self.current.blocks.push(Block::Paragraph { spans });
     }
 
     fn push_quote(&mut self, spans: Vec<Span>) {
-        if spans_text(&spans).trim().is_empty() {
+        if !spans_have_text(&spans) {
             return;
         }
         self.current.blocks.push(Block::Quote { spans });
     }
 
     fn push_list(&mut self, depth: u8, marker: String, spans: Vec<Span>) {
-        if spans_text(&spans).trim().is_empty() {
+        if !spans_have_text(&spans) {
             return;
         }
         self.current.blocks.push(Block::ListItem {
@@ -247,39 +246,33 @@ fn parse_docx_styles(xml_text: &str) -> HashMap<String, StyleMeta> {
 }
 
 fn heading_from_name(name: &str) -> Option<u8> {
-    let lower = name.to_lowercase();
-    if lower.contains("subtitle") || lower.contains("подзаголов") {
+    if name.contains("subtitle") || name.contains("подзаголов") {
         return None;
     }
-    let has_heading = lower.contains("heading")
-        || lower.contains("заголов")
-        || lower == "title"
-        || lower == "заголовок";
+    let has_heading = name.contains("heading")
+        || name.contains("заголов")
+        || name == "title"
+        || name == "заголовок";
     if !has_heading {
         return None;
     }
-    for ch in lower.chars().rev() {
-        if let Some(level) = ch.to_digit(10) {
-            if (1..=6).contains(&level) {
-                return Some(level as u8);
-            }
+    for ch in name.chars().rev() {
+        if let Some(level) = ch.to_digit(10)
+            && (1..=6).contains(&level)
+        {
+            return Some(level as u8);
         }
     }
-    if lower.contains("title") || lower == "заголовок" {
-        Some(1)
-    } else {
-        Some(1)
-    }
+    Some(1)
 }
 
 fn direct_heading(style_id: &str) -> Option<u8> {
     let lower = style_id.to_lowercase().replace(' ', "");
-    if let Some(rest) = lower.strip_prefix("heading") {
-        if let Ok(level) = rest.parse::<u8>() {
-            if (1..=6).contains(&level) {
-                return Some(level);
-            }
-        }
+    if let Some(rest) = lower.strip_prefix("heading")
+        && let Ok(level) = rest.parse::<u8>()
+        && (1..=6).contains(&level)
+    {
+        return Some(level);
     }
     if lower == "title" {
         return Some(1);
@@ -366,18 +359,17 @@ fn parse_docx_paragraph(
         }
     }
 
-    let text = spans_text(&spans);
     if is_title_style || is_author_style {
         if is_title_style
             && !is_author_style
             && assembler.style_title.is_none()
-            && !text.trim().is_empty()
+            && spans_have_text(&spans)
         {
-            assembler.style_title = Some(text.trim().to_string());
+            assembler.style_title = Some(spans_text(&spans).trim().to_string());
         }
         return;
     }
-    if !text.trim().is_empty() {
+    if spans_have_text(&spans) {
         if let Some(level) = heading {
             assembler.push_heading(level, spans);
         } else if is_list || list_marker {
@@ -442,8 +434,8 @@ fn collect_docx_runs(
                     "tab" => push_styled(spans, "\u{00a0}\u{00a0}\u{00a0}\u{00a0}", &style),
                     "br" | "cr" => push_styled(spans, "\n", &style),
                     "noBreakHyphen" => push_styled(spans, "‑", &style),
-                    "drawing" | "pict" => collect_docx_images(child, &mut Vec::new(), images, ctx),
-                    "object" => collect_docx_images(child, &mut Vec::new(), images, ctx),
+                    "drawing" | "pict" => collect_docx_images(child, images, ctx),
+                    "object" => collect_docx_images(child, images, ctx),
                     "instrText" | "delText" | "softHyphen" | "fldChar" => {}
                     _ => {}
                 }
@@ -468,7 +460,7 @@ fn collect_docx_runs(
                 collect_docx_runs(child, inherited, spans, images, ctx);
             }
         }
-        "drawing" | "pict" => collect_docx_images(node, &mut Vec::new(), images, ctx),
+        "drawing" | "pict" => collect_docx_images(node, images, ctx),
         "t" => push_styled(spans, &node.all_text(), inherited),
         "pPr" | "rPr" | "sectPr" | "bookmarkStart" | "bookmarkEnd" => {}
         _ => {
@@ -493,7 +485,7 @@ fn push_styled(spans: &mut Vec<Span>, text: &str, style: &RunStyle) {
         && last.underline == style.underline
         && last.strike == style.strike
         && last.link == style.link
-        && last.code == false
+        && !last.code
         && last.syntax == super::SyntaxKind::Plain
     {
         last.text.push_str(text);
@@ -511,23 +503,16 @@ fn push_styled(spans: &mut Vec<Span>, text: &str, style: &RunStyle) {
     }
 }
 
-fn collect_docx_images(
-    node: &XmlNode,
-    _unused: &mut Vec<String>,
-    images: &mut Vec<Block>,
-    ctx: &mut DocxContext<'_>,
-) {
-    if node.name == "blip" {
-        if let Some(id) = node.attr("embed").or_else(|| node.attr("link")) {
-            if let Some(target) = ctx.rels.get(id) {
-                if let Some(block) = extract_docx_image(target, ctx) {
-                    images.push(block);
-                }
-            }
-        }
+fn collect_docx_images(node: &XmlNode, images: &mut Vec<Block>, ctx: &mut DocxContext<'_>) {
+    if node.name == "blip"
+        && let Some(id) = node.attr("embed").or_else(|| node.attr("link"))
+        && let Some(target) = ctx.rels.get(id)
+        && let Some(block) = extract_docx_image(target, ctx)
+    {
+        images.push(block);
     }
     for child in &node.children {
-        collect_docx_images(child, _unused, images, ctx);
+        collect_docx_images(child, images, ctx);
     }
 }
 
@@ -670,7 +655,7 @@ pub fn office_pdf_cache_path(source: &Path) -> PathBuf {
         .as_ref()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let size = metadata.map(|metadata| metadata.len()).unwrap_or(0);
     data_root().join("cache/office").join(format!(
@@ -721,6 +706,14 @@ fn profile_file_uri(profile: &Path) -> String {
     }
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn ensure_office_pdf(source: &Path) -> Result<PathBuf, String> {
     let output = office_pdf_cache_path(source);
     if output.exists() {
@@ -731,11 +724,10 @@ pub fn ensure_office_pdf(source: &Path) -> Result<PathBuf, String> {
             .map_err(|err| format!("Не удалось создать кэш Office: {err}"))?;
     }
 
-    let work = data_root().join("cache/office").join(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        stable_id(source)
-    ));
+    let work = data_root()
+        .join("cache/office")
+        .join(format!("tmp-{}", super::temp_suffix()));
+    let _work_guard = TempDirGuard(work.clone());
     let profile = work.join("profile");
     let out_dir = work.join("out");
     fs::create_dir_all(&profile).map_err(|err| format!("Не удалось создать профиль: {err}"))?;
@@ -766,18 +758,17 @@ pub fn ensure_office_pdf(source: &Path) -> Result<PathBuf, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_dir_all(&work);
                 return Err("LibreOffice не завершил конвертацию за 90 секунд".to_string());
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&work);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("Ошибка ожидания LibreOffice: {err}"));
             }
         }
     };
 
     if !status.success() {
-        let _ = fs::remove_dir_all(&work);
         return Err("LibreOffice не смог преобразовать документ в PDF".to_string());
     }
 
@@ -789,17 +780,14 @@ pub fn ensure_office_pdf(source: &Path) -> Result<PathBuf, String> {
         .map(|entry| entry.path())
         .find(|path| path.extension().is_some_and(|ext| ext == "pdf"));
     let Some(produced) = produced else {
-        let _ = fs::remove_dir_all(&work);
         return Err("LibreOffice не создал PDF".to_string());
     };
 
-    if let Err(err) = fs::rename(&produced, &output) {
-        if !output.exists() {
-            let _ = fs::remove_dir_all(&work);
-            return Err(format!("Не удалось сохранить PDF Office: {err}"));
-        }
+    if let Err(err) = fs::rename(&produced, &output)
+        && !output.exists()
+    {
+        return Err(format!("Не удалось сохранить PDF Office: {err}"));
     }
-    let _ = fs::remove_dir_all(&work);
     Ok(output)
 }
 
@@ -1058,22 +1046,6 @@ pub fn load_xlsx(path: &Path) -> Result<Document, String> {
             section: index,
         })
         .collect();
-    let search_text = sheets
-        .iter()
-        .map(|sheet| {
-            sheet
-                .rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| cell.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\t")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .collect();
     let title = core_title.unwrap_or_else(|| super::display_title_from_path(path));
     let author = core_author.unwrap_or_default();
 
@@ -1083,7 +1055,7 @@ pub fn load_xlsx(path: &Path) -> Result<Document, String> {
         format: Format::Xlsx,
         content: Content::Sheets(SheetDoc { sheets }),
         toc,
-        search_text,
+        search_text: Vec::new(),
     })
 }
 
@@ -1106,7 +1078,6 @@ fn parse_sheet(
     let root = xml::parse(xml_text).ok()?;
     let sheet_data = root.child("sheetData")?;
     let mut rows: Vec<Vec<SheetCell>> = Vec::new();
-    let mut max_cols = 0usize;
 
     for row in sheet_data.children_named("row") {
         if rows.len() >= MAX_SHEET_ROWS {
@@ -1119,10 +1090,10 @@ fn parse_sheet(
         while rows.len() + 1 < row_index && rows.len() < MAX_SHEET_ROWS {
             rows.push(Vec::new());
         }
-        let mut cells_in_row: Vec<(usize, SheetCell)> = Vec::new();
+        let mut cells: Vec<SheetCell> = Vec::new();
         for cell in row.children_named("c") {
             let reference = cell.attr("r").unwrap_or_default();
-            let col = column_index(reference).unwrap_or(cells_in_row.len());
+            let col = column_index(reference).unwrap_or(cells.len());
             if col >= MAX_SHEET_COLS {
                 continue;
             }
@@ -1152,37 +1123,28 @@ fn parse_sheet(
                     if trimmed.is_empty() {
                         (String::new(), false)
                     } else {
-                        let numeric = trimmed.parse::<f64>().is_ok();
-                        let text = if let Ok(number) = trimmed.parse::<f64>() {
-                            if number.fract() == 0.0 && number.abs() < 1e15 {
-                                format!("{}", number as i64)
-                            } else {
-                                trimmed.to_string()
+                        match trimmed.parse::<f64>() {
+                            Ok(number) => {
+                                let text = if number.fract() == 0.0 && number.abs() < 1e15 {
+                                    (number as i64).to_string()
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                (text, true)
                             }
-                        } else {
-                            trimmed.to_string()
-                        };
-                        (text, numeric)
+                            Err(_) => (trimmed.to_string(), false),
+                        }
                     }
                 }
             };
-            max_cols = max_cols.max(col + 1);
-            cells_in_row.push((
-                col,
-                SheetCell {
-                    text,
-                    numeric,
-                    link: None,
-                },
-            ));
-        }
-        let mut cells = vec![SheetCell::default(); max_cols];
-        for (col, cell) in cells_in_row {
             if col >= cells.len() {
                 cells.resize(col + 1, SheetCell::default());
-                max_cols = cells.len();
             }
-            cells[col] = cell;
+            cells[col] = SheetCell {
+                text,
+                numeric,
+                link: None,
+            };
         }
         rows.push(cells);
     }
@@ -1238,18 +1200,6 @@ fn column_index(reference: &str) -> Option<usize> {
         }
     }
     saw_letter.then_some(value.saturating_sub(1))
-}
-
-#[allow(dead_code)]
-fn column_name(mut index: usize) -> String {
-    index += 1;
-    let mut name = String::new();
-    while index > 0 {
-        let rem = (index - 1) % 26;
-        name.insert(0, (b'A' + rem as u8) as char);
-        index = (index - 1) / 26;
-    }
-    name
 }
 
 #[cfg(test)]
@@ -1356,5 +1306,15 @@ mod tests {
             profile_file_uri(Path::new(r"C:\Users\Alice\profile")),
             "file:///C:/Users/Alice/profile"
         );
+    }
+
+    #[test]
+    fn sparse_xlsx_rows_are_not_padded_to_sheet_width() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Header</t></is></c><c r="CB1" t="inlineStr"><is><t>Last</t></is></c></row><row r="2"><c r="A2" t="n"><v>3.00</v></c></row></sheetData></worksheet>"#;
+        let sheet = parse_sheet("Sheet1", xml, &[], &HashMap::new()).expect("sheet should parse");
+        assert_eq!(sheet.rows[0].len(), MAX_SHEET_COLS);
+        assert_eq!(sheet.rows[1].len(), 1);
+        assert_eq!(sheet.rows[1][0].text, "3");
+        assert!(sheet.rows[1][0].numeric);
     }
 }

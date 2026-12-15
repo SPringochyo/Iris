@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ts() -> i64 {
@@ -56,9 +59,7 @@ impl Format {
             _ => {}
         }
 
-        if is_source_name(&name) {
-            Self::Source
-        } else if SOURCE_EXTENSIONS.contains(&ext.as_str()) {
+        if is_source_name(&name) || SOURCE_EXTENSIONS.contains(&ext.as_str()) {
             Self::Source
         } else {
             Self::Unknown
@@ -537,7 +538,7 @@ pub enum ViewMode {
     List,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default)]
     pub books: Vec<Book>,
@@ -551,19 +552,6 @@ pub struct Library {
     pub view: ViewMode,
     #[serde(default)]
     pub sidebar_hidden: bool,
-}
-
-impl Default for Library {
-    fn default() -> Self {
-        Self {
-            books: Vec::new(),
-            folders: Vec::new(),
-            settings: ReaderSettings::default(),
-            sort: SortMode::default(),
-            view: ViewMode::default(),
-            sidebar_hidden: false,
-        }
-    }
 }
 
 pub fn add_folder_root(folders: &mut Vec<PathBuf>, folder: &Path) -> bool {
@@ -582,6 +570,11 @@ pub fn remove_folder_books(books: &mut Vec<Book>, folder: &Path) -> usize {
 }
 
 pub fn data_root() -> PathBuf {
+    static ROOT: LazyLock<PathBuf> = LazyLock::new(resolve_data_root);
+    ROOT.clone()
+}
+
+fn resolve_data_root() -> PathBuf {
     if let Ok(dir) = std::env::var("IRIS_DATA_DIR")
         && !dir.trim().is_empty()
     {
@@ -670,12 +663,25 @@ pub fn load_library() -> Library {
 pub fn save_library(library: &Library) -> std::io::Result<()> {
     ensure_dirs()?;
     let path = library_path();
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(library)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
-    fs::write(&tmp, data)?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".library.{}.{}.tmp",
+        std::process::id(),
+        SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let file = fs::File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, library).map_err(std::io::Error::other)?;
+        writer.flush()?;
+        drop(writer);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn import_paths(existing: &mut Vec<Book>, paths: &[PathBuf]) -> ImportReport {
@@ -710,22 +716,30 @@ pub struct ImportReport {
 }
 
 pub fn looks_like_text(path: &Path) -> bool {
-    let Ok(data) = fs::read(path) else {
+    const SAMPLE_LEN: u64 = 8192;
+    let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    let sample = &data[..data.len().min(8192)];
-    if sample.iter().any(|byte| *byte == 0) {
+    let mut sample = Vec::with_capacity(SAMPLE_LEN as usize);
+    if file.take(SAMPLE_LEN).read_to_end(&mut sample).is_err() {
+        return false;
+    }
+    if sample.contains(&0) {
         return false;
     }
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    detector.feed(sample, false);
+    detector.feed(&sample, false);
     let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
-    let (text, _, _) = encoding.decode(sample);
-    let control = text
-        .chars()
-        .filter(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-        .count();
-    control * 20 < text.chars().count().max(1)
+    let (text, _, _) = encoding.decode(&sample);
+    let mut total = 0usize;
+    let mut control = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            control += 1;
+        }
+    }
+    control * 20 < total.max(1)
 }
 
 const SKIP_DIRS: &[&str] = &[
@@ -781,10 +795,7 @@ fn scan_folder_inner(root: &Path, limit: usize, out: &mut Vec<PathBuf>, depth: u
             scan_folder_inner(&path, limit, out, depth + 1);
         } else if meta.is_file() {
             let format = Format::from_path(&path);
-            if format != Format::Unknown
-                || is_source_name(&name.to_lowercase())
-                || looks_like_text(&path)
-            {
+            if format != Format::Unknown || looks_like_text(&path) {
                 out.push(path);
             }
         }
@@ -985,5 +996,12 @@ mod tests {
         let encoded = serde_json::to_string(&library).unwrap();
         let decoded: Library = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.folders, folders);
+    }
+
+    #[test]
+    fn human_size_formats_both_languages() {
+        assert_eq!(human_size(512), "512 Б");
+        assert_eq!(human_size_for(1024, Language::Ru), "1 КБ");
+        assert_eq!(human_size_for(1024 * 1024, Language::En), "1.0 MB");
     }
 }

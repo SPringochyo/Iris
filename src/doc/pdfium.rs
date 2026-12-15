@@ -38,6 +38,7 @@ struct FsRectF {
 }
 
 const PDFACTION_URI: c_ulong = 3;
+const MAX_URI_LEN: c_ulong = 64 * 1024;
 
 const FPDF_BITMAP_BGRA: c_int = 4;
 const FPDF_ANNOT: c_int = 0x01;
@@ -709,33 +710,47 @@ impl PdfSession {
             .as_bytes(0)
             .ok_or_else(|| "Пустой буфер обложки PDFium".to_string())?
             .to_vec();
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
-        let tmp = out.with_extension("png.tmp");
-        image::save_buffer_with_format(
-            &tmp,
-            &rgba,
-            w,
-            h,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .map_err(|err| format!("Не удалось сохранить обложку PDF: {err}"))?;
-        std::fs::rename(&tmp, out)
+        let tmp = out.with_extension(format!("{}.tmp", super::temp_suffix()));
+        let result = (|| -> Result<(), String> {
+            image::save_buffer_with_format(
+                &tmp,
+                &rgba,
+                w,
+                h,
+                image::ColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
             .map_err(|err| format!("Не удалось сохранить обложку PDF: {err}"))?;
-        Ok(())
+            std::fs::rename(&tmp, out)
+                .map_err(|err| format!("Не удалось сохранить обложку PDF: {err}"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
 fn decode_utf16_le(bytes: &[u8]) -> Option<String> {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|&ch| ch != 0)
         .collect();
     let text = String::from_utf16_lossy(&units);
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
@@ -1327,7 +1342,7 @@ impl PdfSession {
                 && let Some(get_uri) = api.action_get_uri_path
             {
                 let needed = unsafe { get_uri(inner.doc, action, std::ptr::null_mut(), 0) };
-                if needed > 0 {
+                if needed > 0 && needed <= MAX_URI_LEN {
                     let mut buf = vec![0u8; needed as usize];
                     let written =
                         unsafe { get_uri(inner.doc, action, buf.as_mut_ptr().cast(), needed) };
@@ -1369,6 +1384,50 @@ impl PdfSession {
         unsafe { (api.close_page)(page) };
         Ok(links)
     }
+}
+
+fn decode_pdf_uri(raw: &[u8]) -> String {
+    let raw = if raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    let utf16 = raw.len() >= 2 && raw.len() % 2 == 0 && raw.contains(&0);
+    if utf16 {
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+/// Wraps an already-BGRA buffer directly into `gpui::RenderImage` with zero copy or swizzle.
+pub fn bgra_bytes_to_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Result<Arc<RenderImage>, String> {
+    let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
+        .ok_or_else(|| "Некорректный размер BGRA-буфера".to_string())?;
+    Ok(Arc::new(RenderImage::new(smallvec![Frame::new(buffer)])))
+}
+
+/// Converts an in-place RGBA buffer into BGRA and wraps it in `gpui::RenderImage` without reallocating.
+pub fn rgba_in_place_to_render_image(
+    width: u32,
+    height: u32,
+    mut rgba: Vec<u8>,
+) -> Result<Arc<RenderImage>, String> {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    bgra_bytes_to_render_image(width, height, rgba)
 }
 
 #[cfg(test)]
@@ -1442,46 +1501,4 @@ mod tests {
                 && rect.h > 0.0
         );
     }
-}
-
-fn decode_pdf_uri(raw: &[u8]) -> String {
-    let raw = if raw.last() == Some(&0) {
-        &raw[..raw.len() - 1]
-    } else {
-        raw
-    };
-    let utf16 = raw.len() >= 2 && raw.len() % 2 == 0 && raw.contains(&0);
-    if utf16 {
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .take_while(|&unit| unit != 0)
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(raw).into_owned()
-    }
-}
-
-/// Wraps an already-BGRA buffer directly into `gpui::RenderImage` with zero copy or swizzle.
-pub fn bgra_bytes_to_render_image(
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
-) -> Result<Arc<RenderImage>, String> {
-    let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
-        .ok_or_else(|| "Некорректный размер BGRA-буфера".to_string())?;
-    Ok(Arc::new(RenderImage::new(smallvec![Frame::new(buffer)])))
-}
-
-/// Converts an in-place RGBA buffer into BGRA and wraps it in `gpui::RenderImage` without reallocating.
-pub fn rgba_in_place_to_render_image(
-    width: u32,
-    height: u32,
-    mut rgba: Vec<u8>,
-) -> Result<Arc<RenderImage>, String> {
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    bgra_bytes_to_render_image(width, height, rgba)
 }

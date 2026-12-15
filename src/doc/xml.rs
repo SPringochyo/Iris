@@ -151,7 +151,10 @@ pub fn read_zip_text(
     let mut data = Vec::new();
     file.read_to_end(&mut data)
         .map_err(|err| format!("Ошибка чтения {name}: {err}"))?;
-    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+    Ok(Some(match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }))
 }
 
 pub fn read_zip_bytes(

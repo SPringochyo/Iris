@@ -2676,6 +2676,7 @@ dependencies = [
  "image",
  "libloading",
  "lru",
+ "memchr",
  "memmap2",
  "pulldown-cmark",
  "quick-xml 0.38.4",

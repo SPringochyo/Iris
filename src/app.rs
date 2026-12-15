@@ -780,8 +780,13 @@ fn copy_flow_range_text(content: &crate::doc::Content, start: FlowPoint, end: Fl
                 return out;
             }
             let max_sec = end.key.section.min(flow.sections.len().saturating_sub(1));
-            for section_index in start.key.section..=max_sec {
-                let section = &flow.sections[section_index];
+            for (section_index, section) in flow
+                .sections
+                .iter()
+                .enumerate()
+                .take(max_sec.saturating_add(1))
+                .skip(start.key.section)
+            {
                 let min_b = if section_index == start.key.section {
                     start.key.block
                 } else {
@@ -795,8 +800,13 @@ fn copy_flow_range_text(content: &crate::doc::Content, start: FlowPoint, end: Fl
                 if section.blocks.is_empty() || min_b > max_b {
                     continue;
                 }
-                for block_index in min_b..=max_b {
-                    let block = &section.blocks[block_index];
+                for (block_index, block) in section
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .take(max_b.saturating_add(1))
+                    .skip(min_b)
+                {
                     let base_key = FlowKey {
                         section: section_index,
                         block: block_index,
@@ -868,8 +878,13 @@ fn copy_flow_range_text(content: &crate::doc::Content, start: FlowPoint, end: Fl
                 return out;
             }
             let max_slide = end.key.section.min(fixed.slides.len().saturating_sub(1));
-            for slide_index in start.key.section..=max_slide {
-                let slide = &fixed.slides[slide_index];
+            for (slide_index, slide) in fixed
+                .slides
+                .iter()
+                .enumerate()
+                .take(max_slide.saturating_add(1))
+                .skip(start.key.section)
+            {
                 if !slide.title.is_empty() {
                     let key = FlowKey {
                         section: slide_index,
@@ -1381,6 +1396,7 @@ pub struct IrisApp {
     pub(crate) folder_current: Option<PathBuf>,
     pub(crate) library_search: Entity<TextField>,
     pub(crate) reader_search: Entity<TextField>,
+    last_library_query: String,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) library_scroll: ScrollHandle,
     pub(crate) library_list_scroll: gpui::UniformListScrollHandle,
@@ -1439,8 +1455,12 @@ impl IrisApp {
         let reader_search =
             cx.new(|cx| TextField::new(tr("Поиск по книге", "Search in book"), colors, cx));
         let library_sub = cx.observe(&library_search, |this, _, cx| {
-            this.reset_library_scroll();
-            cx.notify();
+            let query = this.library_search.read(cx).text();
+            if this.last_library_query != query {
+                this.last_library_query = query;
+                this.reset_library_scroll();
+                cx.notify();
+            }
         });
         let reader_sub = cx.observe(&reader_search, |this, _, cx| {
             this.on_reader_query_changed(cx);
@@ -1459,6 +1479,7 @@ impl IrisApp {
             folder_current: None,
             library_search,
             reader_search,
+            last_library_query: String::new(),
             focus_handle: cx.focus_handle(),
             library_scroll: ScrollHandle::new(),
             library_list_scroll: gpui::UniformListScrollHandle::new(),
@@ -2460,12 +2481,14 @@ impl IrisApp {
                     .as_ref()
                     .is_some_and(|reader| reader.pending_scroll.is_some())
                 {
+                    let restore_book_id = id;
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(90))
                             .await;
                         this.update(cx, |app, cx| {
                             if let Some(reader) = app.reader.as_mut()
+                                && reader.book_id == restore_book_id
                                 && !reader.restored
                                 && let Some(fraction) = reader.pending_scroll
                             {
@@ -2550,8 +2573,16 @@ impl IrisApp {
     }
 
     pub(crate) fn on_reader_query_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.reader_search.read(cx).text();
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.query == query)
+        {
+            return;
+        }
         if let Some(reader) = self.reader.as_mut() {
-            reader.query = self.reader_search.read(cx).text();
+            reader.query = query;
         }
         self.refresh_search_hits(cx);
     }
@@ -2847,14 +2878,21 @@ impl IrisApp {
         reader.current_section = section;
         reader.toc_hint = None;
         reader.restored = true;
+        let book_id = reader.book_id;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(45))
                 .await;
             this.update(cx, |app, cx| {
-                app.sync_progress();
-                cx.notify();
+                if app
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.book_id == book_id)
+                {
+                    app.sync_progress();
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -2933,11 +2971,11 @@ impl IrisApp {
                 base.join(candidate)
             };
             let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-            if resolved.is_file() {
-                if Format::from_path(&resolved) != Format::Unknown || looks_like_text(&resolved) {
-                    self.open_paths(vec![resolved], window, cx);
-                    return;
-                }
+            if resolved.is_file()
+                && (Format::from_path(&resolved) != Format::Unknown || looks_like_text(&resolved))
+            {
+                self.open_paths(vec![resolved], window, cx);
+                return;
             }
         }
         self.toast(
@@ -2973,10 +3011,7 @@ impl IrisApp {
         if count == 0 {
             return;
         }
-        let continuous = self.is_continuous();
-        let Some(reader) = self.reader.as_mut() else {
-            return;
-        };
+        let continuous = self.library.settings.continuous && !reader.presentation;
         let page = page.min(count.saturating_sub(1));
         reader.page = page;
         if continuous {
@@ -3409,6 +3444,7 @@ impl IrisApp {
             return;
         };
         reader.flow_selection = FlowSelection::default();
+        reader.pending_flow_link = None;
         reader.sheet_selection = None;
         let Some(words) = reader.page_words_cache.get(&page) else {
             reader.page_selection = None;
@@ -3518,18 +3554,16 @@ impl IrisApp {
         let task = cx.background_spawn(async move {
             let mut pages = cached;
             for page in start.page..=end.page {
-                if !pages.contains_key(&page) {
-                    let words =
-                        crate::doc::load_page_words(&book_path, &fixed, page).unwrap_or_default();
-                    pages.insert(page, words);
-                }
+                pages.entry(page).or_insert_with(|| {
+                    crate::doc::load_page_words(&book_path, &fixed, page).unwrap_or_default()
+                });
             }
             format_page_selection_text(&pages, start, end)
         });
         cx.spawn(async move |_, cx| {
             let out = task.await;
             if !out.trim().is_empty() {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(out));
                 });
             }
@@ -3561,6 +3595,7 @@ impl IrisApp {
             reader.page_drag_start = None;
             reader.page_dragged = true;
             reader.flow_selection = FlowSelection::default();
+            reader.pending_flow_link = None;
             reader.sheet_selection = None;
             cx.notify();
             return;
@@ -3591,6 +3626,7 @@ impl IrisApp {
             reader.page_drag_start = None;
             reader.page_dragged = true;
             reader.flow_selection = FlowSelection::default();
+            reader.pending_flow_link = None;
             reader.sheet_selection = None;
             cx.notify();
         }
@@ -3653,19 +3689,6 @@ impl IrisApp {
         };
         if reader.flow_selection.focus != Some(point) {
             reader.flow_selection.focus = Some(point);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn finish_flow_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(reader) = self.reader.as_mut()
-            && reader.flow_selection.dragging
-        {
-            reader.flow_selection.dragging = false;
-            reader.pending_flow_link = None;
-            if reader.flow_selection.anchor == reader.flow_selection.focus {
-                reader.flow_selection = FlowSelection::default();
-            }
             cx.notify();
         }
     }
@@ -3886,6 +3909,7 @@ impl IrisApp {
         reader.page_drag_start = None;
         reader.page_dragged = false;
         reader.flow_selection = FlowSelection::default();
+        reader.pending_flow_link = None;
         reader.sheet_selection = Some(SheetSelection {
             anchor: SheetCellPos { row: 0, col: 0 },
             focus: SheetCellPos {
@@ -3945,11 +3969,27 @@ impl IrisApp {
     }
 
     pub(crate) fn schedule_center_page(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .reader
+            .as_ref()
+            .map(|reader| (reader.book_id, reader.page))
+        else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(45))
                 .await;
-            this.update(cx, |app, cx| app.center_page_scroll(cx)).ok();
+            this.update(cx, |app, cx| {
+                if app
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| (reader.book_id, reader.page) == target)
+                {
+                    app.center_page_scroll(cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -4129,32 +4169,42 @@ impl IrisApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut dropped_dirs = Vec::new();
-        let files: Vec<PathBuf> = paths
-            .paths()
-            .iter()
-            .flat_map(|path| {
-                if path.is_dir() {
-                    dropped_dirs.push(path.clone());
-                    scan_folder(path, 4000)
-                } else {
-                    vec![path.clone()]
+        let dropped = paths.paths().to_vec();
+        let task = cx.background_spawn(async move {
+            let mut dropped_dirs = Vec::new();
+            let files: Vec<PathBuf> = dropped
+                .iter()
+                .flat_map(|path| {
+                    if path.is_dir() {
+                        dropped_dirs.push(path.clone());
+                        scan_folder(path, 4000)
+                    } else {
+                        vec![path.clone()]
+                    }
+                })
+                .filter(|path| Format::from_path(path) != Format::Unknown || looks_like_text(path))
+                .collect();
+            (files, dropped_dirs)
+        });
+        cx.spawn(async move |this, cx| {
+            let (files, dropped_dirs) = task.await;
+            this.update(cx, |app, cx| {
+                if files.is_empty() {
+                    app.toast(
+                        tr(
+                            "Среди перетащенных файлов нет поддерживаемых книг",
+                            "No supported books were dropped",
+                        ),
+                        true,
+                        cx,
+                    );
+                    return;
                 }
+                app.import_paths_with_folders(files, &dropped_dirs, true, cx);
             })
-            .filter(|path| Format::from_path(path) != Format::Unknown || looks_like_text(path))
-            .collect();
-        if files.is_empty() {
-            self.toast(
-                tr(
-                    "Среди перетащенных файлов нет поддерживаемых книг",
-                    "No supported books were dropped",
-                ),
-                true,
-                cx,
-            );
-            return;
-        }
-        self.import_paths_with_folders(files, &dropped_dirs, true, cx);
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -4710,7 +4760,7 @@ impl IrisApp {
         let frame_px = if viewport_px >= min_content_px {
             let mut px = viewport_px;
             if (px - disp_px) % 2 != 0 {
-                if px - 1 >= min_content_px {
+                if px > min_content_px {
                     px -= 1;
                 } else {
                     px += 1;
@@ -4825,14 +4875,6 @@ impl IrisApp {
                     let w = target_w.clamp(120, 16384);
                     let h = if w == target_w {
                         target_h.clamp(120, (16384.0 * aspect).round().max(120.0) as u32)
-                    } else {
-                        ((w as f32) * aspect).round().max(1.0) as u32
-                    };
-                    (w, h)
-                } else if fixed.pdf_session.is_some() {
-                    let w = target_w.clamp(120, gpu_safe_max_w.min(4096));
-                    let h = if w == target_w {
-                        target_h.min(4096)
                     } else {
                         ((w as f32) * aspect).round().max(1.0) as u32
                     };
@@ -6246,7 +6288,7 @@ impl IrisApp {
 
     pub(crate) fn render_empty_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
-        let root = div()
+        div()
             .flex()
             .flex_col()
             .items_center()
@@ -6320,8 +6362,7 @@ impl IrisApp {
                         "…или просто перетащите файлы в окно",
                         "…or drop files anywhere in this window",
                     )),
-            );
-        root
+            )
     }
 }
 

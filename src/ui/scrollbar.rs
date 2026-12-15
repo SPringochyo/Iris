@@ -49,9 +49,7 @@ pub(crate) fn vertical_scrollbar(
             let scrollable = vertical_metrics(bounds, &handle_prepaint).is_some()
                 || drag_prepaint.borrow().is_some();
             if !blocked && scrollable {
-                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-                Some(hitbox)
+                Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
             } else {
                 None
             }
@@ -63,6 +61,9 @@ pub(crate) fn vertical_scrollbar(
                 *drag_offset.borrow_mut() = None;
                 return;
             };
+            if let Some(hitbox) = hitbox.as_ref() {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
             let bar_w = if hovered || dragging { 8.0 } else { 5.5 };
@@ -308,9 +309,7 @@ pub(crate) fn horizontal_reader_scrollbar(
                 .is_some_and(|(scrollable, ..)| scrollable)
                 || drag_prepaint.borrow().is_some();
             if !blocked && interactive {
-                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-                Some(hitbox)
+                Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
             } else {
                 None
             }
@@ -322,6 +321,9 @@ pub(crate) fn horizontal_reader_scrollbar(
                 *drag_offset.borrow_mut() = None;
                 return;
             };
+            if let Some(hitbox) = hitbox.as_ref() {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
             let bar_h = if scrollable && (hovered || dragging) {

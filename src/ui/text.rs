@@ -1,6 +1,7 @@
 //! Rich text, code blocks, tables and images for flow documents, plus the
 //! `SelectableText` element used by reader selection.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -17,6 +18,8 @@ use crate::doc::{Span, SyntaxKind};
 use crate::i18n::tr;
 use crate::search::SearchMatcher;
 use crate::theme::{MONO, Palette};
+
+type TextPointerCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy)]
 pub struct RichStyle<'a> {
@@ -75,8 +78,9 @@ pub fn rich_text(spans: &[Span], style: RichStyle<'_>) -> Div {
 }
 
 fn runs_for_spans(spans: &[Span], style: RichStyle<'_>) -> (String, Vec<TextRun>) {
-    let mut text = String::new();
-    let mut runs = Vec::new();
+    let text_len: usize = spans.iter().map(|span| span.text.len()).sum();
+    let mut text = String::with_capacity(text_len);
+    let mut runs = Vec::with_capacity(spans.len());
     for span in spans {
         let span_color = if span.link.is_some() {
             style.palette.accent
@@ -207,8 +211,8 @@ struct SelectableText {
     id: ElementId,
     text: StyledText,
     allow_margin_drag: bool,
-    on_down: Rc<dyn Fn(usize, &mut Window, &mut App)>,
-    on_move: Rc<dyn Fn(usize, &mut Window, &mut App)>,
+    on_down: TextPointerCallback,
+    on_move: TextPointerCallback,
 }
 
 fn text_index_at(layout: &TextLayout, position: Point<Pixels>) -> usize {
@@ -256,9 +260,7 @@ impl Element for SelectableText {
     ) -> Hitbox {
         self.text
             .prepaint(None, inspector_id, bounds, state, window, cx);
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        window.set_cursor_style(CursorStyle::IBeam, &hitbox);
-        hitbox
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
     fn paint(
@@ -273,6 +275,7 @@ impl Element for SelectableText {
     ) {
         self.text
             .paint(None, inspector_id, bounds, state, &mut (), window, cx);
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
         let text_layout = self.text.layout().clone();
 
         {
@@ -322,7 +325,6 @@ pub fn selectable_rich_text(
     style: RichStyle<'_>,
     on_down: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_move: impl Fn(usize, &mut Window, &mut App) + 'static,
-    _on_up: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     selectable_rich_text_with(id, spans, style, true, on_down, on_move)
 }
@@ -423,8 +425,8 @@ pub fn syntax_color(kind: SyntaxKind, palette: &Palette) -> Hsla {
 
 pub struct CodeSelection {
     pub selected: Option<Range<usize>>,
-    pub on_down: Rc<dyn Fn(usize, &mut Window, &mut App)>,
-    pub on_move: Rc<dyn Fn(usize, &mut Window, &mut App)>,
+    pub on_down: TextPointerCallback,
+    pub on_move: TextPointerCallback,
 }
 
 #[derive(Clone)]
@@ -469,15 +471,30 @@ pub fn code_block(
         selection: None,
         bold_all: false,
     };
-    let (text, runs) = runs_for_spans(spans, style.with_selection(selected.clone()));
+    let (text, runs) = if selection.is_none() {
+        runs_for_spans(spans, style)
+    } else {
+        (String::new(), Vec::new())
+    };
     let lines = code.lines().count().max(1);
-    let width = format!("{}", lines).len().max(2);
-    let gutter = (1..=lines)
-        .map(|line| format!("{line:>width$}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let width = {
+        let mut value = lines;
+        let mut digits = 1usize;
+        while value >= 10 {
+            value /= 10;
+            digits += 1;
+        }
+        digits.max(2)
+    };
+    let mut gutter = String::with_capacity(lines * (width + 1));
+    for line in 1..=lines {
+        let _ = write!(gutter, "{line:>width$}");
+        if line < lines {
+            gutter.push('\n');
+        }
+    }
     let language = language_label(lang);
-    let copy_text = text.clone();
+    let copy_text = code.to_string();
     let scroll_id = SharedString::from(format!("code-scroll-{id}"));
 
     let header = div()
@@ -618,19 +635,6 @@ fn language_label(lang: Option<&str>) -> String {
     }
 }
 
-/// Renders a table with plain, non-selectable cells.
-#[allow(dead_code)]
-pub fn table_block(
-    header: &[String],
-    rows: &[Vec<String>],
-    palette: &Palette,
-    width: f32,
-) -> gpui::Stateful<Div> {
-    table_block_with(header, rows, palette, width, 1.0, |_, _, text, _| {
-        div().child(text.to_string()).into_any_element()
-    })
-}
-
 pub fn table_block_with<F>(
     header: &[String],
     rows: &[Vec<String>],
@@ -719,8 +723,8 @@ where
         palette.reading_bg
     });
     for column in 0..columns {
-        let text = cells.get(column).cloned().unwrap_or_default();
-        let content = render_cell(row_index, column, &text, header);
+        let text = cells.get(column).map(String::as_str).unwrap_or("");
+        let content = render_cell(row_index, column, text, header);
         row = row.child(
             div()
                 .flex_none()

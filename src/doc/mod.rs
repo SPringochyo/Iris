@@ -17,6 +17,17 @@ pub mod xml;
 
 use crate::model::Format;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn temp_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixedKind {
@@ -291,6 +302,12 @@ pub fn spans_text(spans: &[Span]) -> String {
     out
 }
 
+pub fn spans_have_text(spans: &[Span]) -> bool {
+    spans
+        .iter()
+        .any(|span| span.text.chars().any(|ch| !ch.is_whitespace()))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BookProbe {
     pub title: Option<String>,
@@ -402,16 +419,4 @@ pub fn finish_flow(mut sections: Vec<Section>, current: Section) -> FlowDoc {
         })
         .collect();
     FlowDoc { sections, toc }
-}
-
-/// Flow search scans `FlowDoc::sections` on demand without duplicating the whole
-/// document into `Document::search_text`.
-pub fn make_search_text_flow(_flow: &FlowDoc) -> Vec<String> {
-    Vec::new()
-}
-
-#[allow(dead_code)]
-fn _assert_send() {
-    fn is_send<T: Send>() {}
-    is_send::<Document>();
 }

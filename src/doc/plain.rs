@@ -3,8 +3,7 @@
 
 use super::text::{normalize_text, source_language_hint};
 use super::{
-    Block, BookProbe, Document, FlowDoc, Section, Span, finish_flow, make_search_text_flow,
-    start_section, syntax,
+    Block, BookProbe, Document, FlowDoc, Section, Span, finish_flow, start_section, syntax,
 };
 use crate::model::Format;
 use std::path::Path;
@@ -16,9 +15,9 @@ pub fn load(path: &Path, text: &str, format: Format) -> Result<Document, String>
     let is_source = format == Format::Source
         || (format == Format::Unknown && source_language_hint(path).is_some());
     if is_source {
-        Ok(source_document(path, &text))
+        Ok(source_document(path, text.as_ref()))
     } else {
-        Ok(text_document(path, &text))
+        Ok(text_document(path, text.as_ref()))
     }
 }
 
@@ -46,7 +45,8 @@ pub fn probe(path: &Path, format: Format) -> BookProbe {
     if file.take(64 * 1024).read_to_end(&mut sample).is_err() {
         return BookProbe::default();
     }
-    let text = normalize_text(&super::text::decode_text(&sample));
+    let decoded = super::text::decode_text(&sample);
+    let text = normalize_text(&decoded);
     let author = text
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -69,10 +69,36 @@ pub fn probe(path: &Path, format: Format) -> BookProbe {
 
 fn source_document(path: &Path, text: &str) -> Document {
     let hint = source_language_hint(path);
-    let lines: Vec<&str> = text.lines().collect();
     let mut sections = Vec::new();
-
-    if lines.is_empty() {
+    let mut lines = text.lines();
+    let mut next_line = 1usize;
+    while let Some(first) = lines.next() {
+        let mut chunk_lines = Vec::with_capacity(CODE_CHUNK_LINES);
+        chunk_lines.push(first);
+        for _ in 1..CODE_CHUNK_LINES {
+            let Some(line) = lines.next() else {
+                break;
+            };
+            chunk_lines.push(line);
+        }
+        let start = next_line;
+        let end = start + chunk_lines.len() - 1;
+        next_line = end + 1;
+        let mut code = chunk_lines.join("\n");
+        code.push('\n');
+        let mut spans = syntax::highlight(&code, hint.as_deref());
+        super::links::annotate_bare_urls(&mut spans);
+        sections.push(Section {
+            title: Some(format!("Строки {start}–{end}")),
+            level: 99,
+            blocks: vec![Block::Code {
+                lang: hint.clone(),
+                text: code,
+                spans,
+            }],
+        });
+    }
+    if sections.is_empty() {
         sections.push(Section {
             title: None,
             level: 0,
@@ -80,31 +106,12 @@ fn source_document(path: &Path, text: &str) -> Document {
                 spans: vec![Span::text("Файл пуст.")],
             }],
         });
-    } else {
-        for (chunk, chunk_lines) in lines.chunks(CODE_CHUNK_LINES).enumerate() {
-            let start = chunk * CODE_CHUNK_LINES + 1;
-            let end = start + chunk_lines.len() - 1;
-            let mut code = chunk_lines.join("\n");
-            code.push('\n');
-            let mut spans = syntax::highlight(&code, hint.as_deref());
-            super::links::annotate_bare_urls(&mut spans);
-            sections.push(Section {
-                title: Some(format!("Строки {start}–{end}")),
-                level: 99,
-                blocks: vec![Block::Code {
-                    lang: hint.clone(),
-                    text: code,
-                    spans,
-                }],
-            });
-        }
     }
 
     let flow = FlowDoc {
         sections,
         toc: Vec::new(),
     };
-    let search_text = make_search_text_flow(&flow);
     let author = path
         .parent()
         .and_then(|parent| parent.file_name())
@@ -123,7 +130,7 @@ fn source_document(path: &Path, text: &str) -> Document {
         format: Format::Source,
         toc: flow.toc.clone(),
         content: super::Content::Flow(flow),
-        search_text,
+        search_text: Vec::new(),
     }
 }
 
@@ -163,7 +170,6 @@ fn text_document(path: &Path, text: &str) -> Document {
     );
 
     let flow = finish_flow(sections, current);
-    let search_text = make_search_text_flow(&flow);
     let toc = flow.toc.clone();
 
     Document {
@@ -171,7 +177,7 @@ fn text_document(path: &Path, text: &str) -> Document {
         author,
         format: Format::Txt,
         toc,
-        search_text,
+        search_text: Vec::new(),
         content: super::Content::Flow(flow),
     }
 }
@@ -190,42 +196,107 @@ fn flush_paragraph(
         return;
     }
 
-    if !*saw_author && *para_count < 4 {
-        if let Some(rest) = content
+    if !*saw_author
+        && *para_count < 4
+        && let Some(rest) = content
             .strip_prefix("Автор:")
             .or_else(|| content.strip_prefix("АВТОР:"))
             .or_else(|| content.strip_prefix("Author:"))
             .or_else(|| content.strip_prefix("author:"))
-        {
-            *author = rest.trim().trim_start_matches('—').trim().to_string();
-            *saw_author = true;
-            paragraph.clear();
-            return;
-        }
+    {
+        *author = rest.trim().trim_start_matches('—').trim().to_string();
+        *saw_author = true;
+        paragraph.clear();
+        return;
     }
 
     let single_line = !content.contains('\n');
-    if single_line && looks_like_chapter_heading(content) && content.chars().count() <= 100 {
+    if single_line && looks_like_chapter_heading(content) {
         start_section(sections, current, Some(content.to_string()), 1);
         let mut spans = vec![Span::text(content)];
         super::links::annotate_bare_urls(&mut spans);
         current.blocks.push(Block::Heading { level: 1, spans });
     } else {
-        let mut joined = content
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        while joined.contains("  ") {
-            joined = joined.replace("  ", " ");
-        }
+        let joined = collapse_paragraph_lines(content);
         let mut spans = vec![Span::text(joined)];
         super::links::annotate_bare_urls(&mut spans);
         current.blocks.push(Block::Paragraph { spans });
     }
     *para_count += 1;
     paragraph.clear();
+}
+
+fn collapse_paragraph_lines(content: &str) -> String {
+    let mut joined = String::with_capacity(content.len());
+    let mut last_space = true;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        for ch in line.chars() {
+            if ch == ' ' {
+                if !last_space {
+                    joined.push(' ');
+                    last_space = true;
+                }
+            } else {
+                joined.push(ch);
+                last_space = false;
+            }
+        }
+        if !joined.is_empty() && !last_space {
+            joined.push(' ');
+            last_space = true;
+        }
+    }
+    if joined.ends_with(' ') {
+        joined.pop();
+    }
+    joined
+}
+
+fn looks_like_chapter_heading(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 100 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let keywords = [
+        "глава ",
+        "глава.",
+        "часть ",
+        "часть.",
+        "chapter ",
+        "part ",
+        "prologue",
+        "epilogue",
+        "пролог",
+        "эпилог",
+        "книга ",
+        "book ",
+    ];
+    if keywords.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+
+    let words = text.split_whitespace().count();
+    if (2..=9).contains(&words)
+        && text.chars().any(|ch| ch.is_alphabetic())
+        && !text.ends_with('.')
+        && !text.ends_with(',')
+        && !text.ends_with('!')
+        && !text.ends_with('?')
+    {
+        let uppercase = text
+            .chars()
+            .filter(|ch| ch.is_alphabetic())
+            .all(|ch| ch.is_uppercase());
+        if uppercase {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -280,47 +351,4 @@ mod tests {
         }
         assert_eq!(source_links, vec!["https://example.com/z".to_string()]);
     }
-}
-
-fn looks_like_chapter_heading(text: &str) -> bool {
-    let text = text.trim();
-    if text.is_empty() || text.chars().count() > 100 {
-        return false;
-    }
-    let lower = text.to_lowercase();
-    let keywords = [
-        "глава ",
-        "глава.",
-        "часть ",
-        "часть.",
-        "chapter ",
-        "part ",
-        "prologue",
-        "epilogue",
-        "пролог",
-        "эпилог",
-        "книга ",
-        "book ",
-    ];
-    if keywords.iter().any(|prefix| lower.starts_with(prefix)) {
-        return true;
-    }
-
-    let words = text.split_whitespace().count();
-    if (2..=9).contains(&words)
-        && text.chars().any(|ch| ch.is_alphabetic())
-        && !text.ends_with('.')
-        && !text.ends_with(',')
-        && !text.ends_with('!')
-        && !text.ends_with('?')
-    {
-        let uppercase = text
-            .chars()
-            .filter(|ch| ch.is_alphabetic())
-            .all(|ch| ch.is_uppercase());
-        if uppercase {
-            return true;
-        }
-    }
-    false
 }

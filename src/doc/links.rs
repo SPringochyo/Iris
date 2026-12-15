@@ -13,36 +13,42 @@ pub(crate) fn annotate_bare_urls(spans: &mut Vec<Span>) {
             out.push(span);
             continue;
         }
-        let mut rest = span.text.as_str();
+        if find_url_start(&span.text).is_none() {
+            push_merged(&mut out, span);
+            continue;
+        }
+        let mut template = span;
+        let text = std::mem::take(&mut template.text);
+        let mut rest = text.as_str();
         while !rest.is_empty() {
             let Some(start) = find_url_start(rest) else {
-                let mut tail = span.clone();
-                tail.text = rest.to_string();
-                push_merged(&mut out, tail);
+                if !rest.is_empty() {
+                    let mut tail = template.clone();
+                    tail.text = rest.to_string();
+                    push_merged(&mut out, tail);
+                }
                 break;
             };
             if start > 0 {
-                let mut prefix = span.clone();
+                let mut prefix = template.clone();
                 prefix.text = rest[..start].to_string();
                 push_merged(&mut out, prefix);
             }
             let after = &rest[start..];
             let end = url_end(after);
             let raw = &after[..end];
-            let trimmed = raw.trim_end_matches(|ch: char| {
-                matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
-            });
+            let trimmed = trim_url_suffix(raw);
             if trimmed.is_empty() {
-                let mut tail = span.clone();
+                let mut tail = template.clone();
                 tail.text = after[..end].to_string();
                 push_merged(&mut out, tail);
             } else {
-                let mut link_span = span.clone();
+                let mut link_span = template.clone();
                 link_span.text = trimmed.to_string();
                 link_span.link = Some(trimmed.to_string());
                 push_merged(&mut out, link_span);
                 if trimmed.len() < end {
-                    let mut tail = span.clone();
+                    let mut tail = template.clone();
                     tail.text = after[trimmed.len()..end].to_string();
                     push_merged(&mut out, tail);
                 }
@@ -87,6 +93,24 @@ fn url_end(text: &str) -> usize {
     text.len()
 }
 
+fn trim_url_suffix(raw: &str) -> &str {
+    let mut end = raw.len();
+    while let Some(ch) = raw[..end].chars().next_back() {
+        let strip = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => raw[..end].matches(')').count() > raw[..end].matches('(').count(),
+            ']' => raw[..end].matches(']').count() > raw[..end].matches('[').count(),
+            '}' => raw[..end].matches('}').count() > raw[..end].matches('{').count(),
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        end -= ch.len_utf8();
+    }
+    &raw[..end]
+}
+
 fn push_merged(out: &mut Vec<Span>, span: Span) {
     if span.text.is_empty() {
         return;
@@ -124,6 +148,9 @@ pub(crate) fn normalize_heading_slug(text: &str) -> String {
 }
 
 pub(crate) fn decode_percent(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -179,5 +206,17 @@ mod tests {
             "привет"
         );
         assert_eq!(decode_percent("100% ok"), "100% ok");
+    }
+
+    #[test]
+    fn bare_url_trims_only_unbalanced_closing_punctuation() {
+        let mut spans = vec![Span::text("(see https://en.wikipedia.org/wiki/Foo_(bar)).")];
+        annotate_bare_urls(&mut spans);
+        let link = spans
+            .iter()
+            .find_map(|span| span.link.as_deref())
+            .expect("url should be detected");
+        assert_eq!(link, "https://en.wikipedia.org/wiki/Foo_(bar)");
+        assert!(spans.iter().any(|span| span.text == ")."));
     }
 }

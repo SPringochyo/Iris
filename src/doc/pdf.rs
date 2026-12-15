@@ -368,7 +368,14 @@ fn parse_item_page(event: &quick_xml::events::BytesStart<'_>) -> Option<usize> {
 }
 
 fn collapse_whitespace(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn first_descendant_page(nodes: &[OutlineNode], max_page: usize) -> Option<usize> {
@@ -411,11 +418,6 @@ fn flatten_outline(nodes: &[OutlineNode], level: u8, page_count: usize, out: &mu
     }
 }
 
-#[allow(dead_code)]
-pub fn extract_text_pages(path: &Path, page_count: usize) -> Vec<String> {
-    extract_text_pages_with_session(path, page_count, None)
-}
-
 pub fn extract_text_pages_with_session(
     path: &Path,
     page_count: usize,
@@ -455,11 +457,6 @@ pub fn extract_text_pages_with_session(
 
 /// Extracts normalized word boxes for a single PDF page with `pdftotext -tsv`,
 /// falling back to PDFium (`FPDFText_*`) when Poppler is unavailable.
-#[allow(dead_code)]
-pub fn page_words(path: &Path, page: usize) -> Result<Vec<PageWord>, String> {
-    page_words_with_session(path, None, page)
-}
-
 pub fn page_words_with_session(
     path: &Path,
     session: Option<&Arc<super::pdfium::PdfSession>>,
@@ -626,7 +623,7 @@ pub(crate) fn downscale_cover_if_oversized(path: &Path, max_dim: u32) -> bool {
         return false;
     };
     let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
-    let tmp = path.with_extension("png.tmp");
+    let tmp = path.with_extension(format!("{}.tmp", super::temp_suffix()));
     if resized
         .save_with_format(&tmp, image::ImageFormat::Png)
         .is_err()
@@ -645,13 +642,12 @@ fn render_scaled_to(path: &Path, page: usize, max_dim: u32, out: &Path) -> Resul
     let parent = out
         .parent()
         .ok_or_else(|| "Неверный путь кэша".to_string())?;
-    let stem = format!(
+    let prefix = parent.join(format!(
         ".iris-cover-{}-{}-{}",
         page + 1,
         max_dim,
-        std::process::id()
-    );
-    let prefix = parent.join(stem);
+        super::temp_suffix()
+    ));
     let mut cmd = Command::new("pdftoppm");
     cmd.args([
         "-f",
@@ -673,7 +669,10 @@ fn render_scaled_to(path: &Path, page: usize, max_dim: u32, out: &Path) -> Resul
         return Err(format!("Не удалось отрисовать обложку PDF: {}", err.trim()));
     }
     let produced = prefix.with_extension("png");
-    fs::rename(&produced, out).map_err(|err| format!("Не удалось сохранить обложку PDF: {err}"))?;
+    if let Err(err) = fs::rename(&produced, out) {
+        let _ = fs::remove_file(&produced);
+        return Err(format!("Не удалось сохранить обложку PDF: {err}"));
+    }
     Ok(())
 }
 
@@ -681,8 +680,12 @@ fn render_to(path: &Path, page: usize, dpi: u32, out: &Path) -> Result<(), Strin
     let parent = out
         .parent()
         .ok_or_else(|| "Неверный путь кэша".to_string())?;
-    let stem = format!(".iris-render-{}-{}-{}", page + 1, dpi, std::process::id());
-    let prefix = parent.join(stem);
+    let prefix = parent.join(format!(
+        ".iris-render-{}-{}-{}",
+        page + 1,
+        dpi,
+        super::temp_suffix()
+    ));
     let mut cmd = Command::new("pdftoppm");
     cmd.args([
         "-f",
@@ -707,38 +710,44 @@ fn render_to(path: &Path, page: usize, dpi: u32, out: &Path) -> Result<(), Strin
         ));
     }
     let produced = prefix.with_extension("png");
-    if let Ok((width, height)) = image::image_dimensions(&produced)
-        && (width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM)
-    {
-        let _ = fs::remove_file(&produced);
-        let mut scaled_cmd = Command::new("pdftoppm");
-        scaled_cmd
-            .args([
-                "-f",
-                &(page + 1).to_string(),
-                "-l",
-                &(page + 1).to_string(),
-                "-scale-to",
-                &MAX_TEXTURE_DIM.to_string(),
-                "-png",
-                "-singlefile",
-            ])
-            .arg(path)
-            .arg(&prefix)
-            .env("LC_ALL", "C");
-        let scaled = run_command_output(scaled_cmd)
-            .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
-        if !scaled.status.success() {
-            let err = String::from_utf8_lossy(&scaled.stderr);
-            return Err(format!(
-                "Не удалось отрисовать страницу PDF: {}",
-                err.trim()
-            ));
+    let result = (|| -> Result<(), String> {
+        if let Ok((width, height)) = image::image_dimensions(&produced)
+            && (width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM)
+        {
+            let _ = fs::remove_file(&produced);
+            let mut scaled_cmd = Command::new("pdftoppm");
+            scaled_cmd
+                .args([
+                    "-f",
+                    &(page + 1).to_string(),
+                    "-l",
+                    &(page + 1).to_string(),
+                    "-scale-to",
+                    &MAX_TEXTURE_DIM.to_string(),
+                    "-png",
+                    "-singlefile",
+                ])
+                .arg(path)
+                .arg(&prefix)
+                .env("LC_ALL", "C");
+            let scaled = run_command_output(scaled_cmd)
+                .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
+            if !scaled.status.success() {
+                let err = String::from_utf8_lossy(&scaled.stderr);
+                return Err(format!(
+                    "Не удалось отрисовать страницу PDF: {}",
+                    err.trim()
+                ));
+            }
         }
+        fs::rename(&produced, out)
+            .map_err(|err| format!("Не удалось сохранить страницу PDF: {err}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&produced);
     }
-    fs::rename(&produced, out)
-        .map_err(|err| format!("Не удалось сохранить страницу PDF: {err}"))?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]

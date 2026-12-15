@@ -466,7 +466,7 @@ pub fn section_title(text: impl Into<SharedString>, palette: &Palette) -> Div {
         .font_family(ui_font())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.muted)
-        .child(text.into().to_string().to_uppercase())
+        .child(text.into().to_uppercase())
 }
 
 pub fn divider(palette: &Palette) -> Div {

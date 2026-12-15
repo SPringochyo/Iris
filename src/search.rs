@@ -193,16 +193,31 @@ pub fn search_document_with(doc: &Document, matcher: &SearchMatcher) -> Vec<Sear
                 if hits.len() >= MAX_SEARCH_HITS {
                     return hits;
                 }
-                let Some(text) = doc.search_text.get(index) else {
-                    continue;
-                };
-                let Some((line, range)) = text
-                    .lines()
-                    .find_map(|line| matcher.find_first(line).map(|range| (line, range)))
-                else {
-                    continue;
-                };
-                if let Some(snippet) = make_snippet(line, range) {
+                let mut snippet = None;
+                if let Some(text) = doc.search_text.get(index) {
+                    if let Some((line, range)) = text
+                        .lines()
+                        .find_map(|line| matcher.find_first(line).map(|range| (line, range)))
+                    {
+                        snippet = make_snippet(line, range);
+                    }
+                } else {
+                    let mut row_buf = String::new();
+                    for row in &sheet.rows {
+                        row_buf.clear();
+                        for (column, cell) in row.iter().enumerate() {
+                            if column > 0 {
+                                row_buf.push('\t');
+                            }
+                            row_buf.push_str(&cell.text);
+                        }
+                        if let Some(range) = matcher.find_first(&row_buf) {
+                            snippet = make_snippet(&row_buf, range);
+                            break;
+                        }
+                    }
+                }
+                if let Some(snippet) = snippet {
                     hits.push(SearchHit {
                         title: format!("{} «{}»", tr("Лист", "Sheet"), sheet.name),
                         snippet,
@@ -215,25 +230,96 @@ pub fn search_document_with(doc: &Document, matcher: &SearchMatcher) -> Vec<Sear
     hits
 }
 
+fn find_ci_ascii(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut start = 0usize;
+    while start + needle.len() <= haystack.len() {
+        let slice = &haystack[start..];
+        let found = if lower == upper {
+            memchr::memchr(first, slice)
+        } else {
+            memchr::memchr2(lower, upper, slice)
+        };
+        let position = found?;
+        let candidate = start + position;
+        if candidate + needle.len() > haystack.len() {
+            return None;
+        }
+        if haystack[candidate..candidate + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(candidate);
+        }
+        start = candidate + 1;
+    }
+    None
+}
+
+fn next_lower_boundary(lower: &str, mut offset: usize) -> usize {
+    offset = offset.min(lower.len());
+    while offset < lower.len() && !lower.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
+}
+
+/// Lowercases `text` and records, for every lowercase byte offset, the
+/// corresponding byte offset in the original string. This keeps match ranges
+/// valid even when Unicode lowercasing changes byte lengths (for example `İ`).
+fn lowercase_with_offsets(text: &str) -> (String, Vec<usize>) {
+    let mut lower = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len() + 1);
+    offsets.push(0);
+    for (orig_idx, ch) in text.char_indices() {
+        let orig_end = orig_idx + ch.len_utf8();
+        let mut had_lowercase = false;
+        for lc in ch.to_lowercase() {
+            had_lowercase = true;
+            let before = lower.len();
+            lower.push(lc);
+            let after = lower.len();
+            for _ in (before + 1)..after {
+                offsets.push(orig_idx);
+            }
+            offsets.push(orig_end);
+        }
+        if !had_lowercase && let Some(last) = offsets.last_mut() {
+            *last = orig_end;
+        }
+    }
+    (lower, offsets)
+}
+
 pub fn find_ci(haystack: &str, query_lower: &str) -> Option<(usize, usize)> {
     if query_lower.is_empty() {
         return None;
     }
-    let lower = haystack.to_lowercase();
+    if haystack.is_ascii() {
+        if !query_lower.is_ascii() {
+            return None;
+        }
+        return find_ci_ascii(haystack.as_bytes(), query_lower.as_bytes())
+            .map(|start| (start, start + query_lower.len()));
+    }
+    let (lower, offsets) = lowercase_with_offsets(haystack);
     let mut start = 0usize;
-    while let Some(position) = lower.get(start..)?.find(query_lower) {
-        let abs = start + position;
-        let end = (abs + query_lower.len()).min(haystack.len());
-        if haystack.is_char_boundary(abs) && haystack.is_char_boundary(end) {
-            return Some((abs, end));
-        }
-        start = abs + 1;
-        while !haystack.is_char_boundary(start) {
-            start += 1;
-        }
-        if start >= haystack.len() {
+    while start < lower.len() {
+        let Some(position) = lower[start..].find(query_lower) else {
             break;
+        };
+        let abs = start + position;
+        let end = abs + query_lower.len();
+        if let (Some(&orig_start), Some(&orig_end)) = (offsets.get(abs), offsets.get(end))
+            && orig_start < orig_end
+            && haystack.is_char_boundary(orig_start)
+            && haystack.is_char_boundary(orig_end)
+        {
+            return Some((orig_start, orig_end));
         }
+        start = next_lower_boundary(&lower, abs + 1);
     }
     None
 }
@@ -242,7 +328,26 @@ pub fn find_all_ci(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
     if query_lower.is_empty() {
         return Vec::new();
     }
-    let lower = text.to_lowercase();
+    if text.is_ascii() {
+        if !query_lower.is_ascii() {
+            return Vec::new();
+        }
+        let haystack = text.as_bytes();
+        let needle = query_lower.as_bytes();
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while from + needle.len() <= haystack.len() {
+            let Some(position) = find_ci_ascii(&haystack[from..], needle) else {
+                break;
+            };
+            let start = from + position;
+            let end = start + needle.len();
+            out.push((start, end));
+            from = end;
+        }
+        return out;
+    }
+    let (lower, offsets) = lowercase_with_offsets(text);
     let mut out = Vec::new();
     let mut from = 0usize;
     while from < lower.len() {
@@ -250,15 +355,16 @@ pub fn find_all_ci(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
             break;
         };
         let start = from + found;
-        let end = (start + query_lower.len()).min(text.len());
-        if text.is_char_boundary(start) && text.is_char_boundary(end) {
-            out.push((start, end));
-            from = end.max(start + 1);
+        let end = start + query_lower.len();
+        if let (Some(&orig_start), Some(&orig_end)) = (offsets.get(start), offsets.get(end))
+            && orig_start < orig_end
+            && text.is_char_boundary(orig_start)
+            && text.is_char_boundary(orig_end)
+        {
+            out.push((orig_start, orig_end));
+            from = next_lower_boundary(&lower, end.max(start + 1));
         } else {
-            from = start + 1;
-        }
-        while from < lower.len() && !lower.is_char_boundary(from) {
-            from += 1;
+            from = next_lower_boundary(&lower, start + 1);
         }
     }
     out
@@ -416,5 +522,63 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(search_document_with(&doc, &strict_inline).is_empty());
+    }
+
+    #[test]
+    fn case_insensitive_search_preserves_original_byte_ranges() {
+        assert_eq!(find_ci("Hello World", "world"), Some((6, 11)));
+        assert_eq!(find_ci("Hello World", "xyz"), None);
+        assert_eq!(find_all_ci("Ab aB ab", "ab"), vec![(0, 2), (3, 5), (6, 8)]);
+
+        // `İ` lowercases to two code points, so naive offsets would drift.
+        let text = "İstanbul";
+        let (start, end) = find_ci(text, "stan").expect("match must exist");
+        assert_eq!(&text[start..end], "stan");
+
+        let text = "Привет Мир";
+        let (start, end) = find_ci(text, "мир").expect("cyrillic match must exist");
+        assert_eq!(&text[start..end], "Мир");
+        let ranges = find_all_ci(text, "и");
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.iter().all(|&(start, end)| &text[start..end] == "и"));
+    }
+
+    #[test]
+    fn sheet_search_builds_rows_when_search_text_is_empty() {
+        let doc = Document {
+            title: "Sheet".into(),
+            author: String::new(),
+            format: crate::model::Format::Xlsx,
+            toc: Vec::new(),
+            content: Content::Sheets(crate::doc::SheetDoc {
+                sheets: vec![crate::doc::Sheet {
+                    name: "Sheet1".into(),
+                    rows: vec![vec![
+                        crate::doc::SheetCell {
+                            text: "Hello".into(),
+                            ..Default::default()
+                        },
+                        crate::doc::SheetCell {
+                            text: "World".into(),
+                            ..Default::default()
+                        },
+                    ]],
+                }],
+            }),
+            search_text: Vec::new(),
+        };
+        let matcher = SearchMatcher::compile(
+            "world",
+            SearchOptions {
+                regex: false,
+                case_sensitive: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let hits = search_document_with(&doc, &matcher);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("World"));
+        assert_eq!(hits[0].location, SearchLocation::Sheet(0));
     }
 }

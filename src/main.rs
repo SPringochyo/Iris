@@ -137,32 +137,27 @@ fn main() {
 
         let app_entity = cx.new(IrisApp::new);
 
-        let quit_subscription = cx.on_app_quit({
-            let entity = app_entity.clone();
-            move |cx| {
-                entity.update(cx, |app, _| {
-                    app.sync_progress();
-                    app.save();
-                });
+        app_entity.update(cx, |app, cx| {
+            let quit_subscription = cx.on_app_quit(|app, _| {
+                app.sync_progress();
+                app.save();
                 async {}
-            }
+            });
+            let keystroke_subscription = cx.observe_keystrokes(|app, event, window, cx| {
+                app.on_keystroke(event, window, cx);
+            });
+            app._subscriptions.push(quit_subscription);
+            app._subscriptions.push(keystroke_subscription);
         });
-        std::mem::forget(quit_subscription);
-
-        let keystroke_subscription = cx.observe_keystrokes({
-            let entity = app_entity.clone();
-            move |event, window, cx| {
-                entity.update(cx, |app, cx| app.on_keystroke(event, window, cx));
-            }
-        });
-        std::mem::forget(keystroke_subscription);
 
         let close_subscription = cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         });
-        std::mem::forget(close_subscription);
+        app_entity.update(cx, |app, _| {
+            app._subscriptions.push(close_subscription);
+        });
 
         let cli_paths: Vec<std::path::PathBuf> = std::env::args_os()
             .skip(1)

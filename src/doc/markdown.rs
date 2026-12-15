@@ -2,11 +2,12 @@
 //! tables, images, code highlighting and heading-based TOC.
 
 use super::{
-    Block, BookProbe, Content, Document, Section, Span, finish_flow, make_search_text_flow,
-    spans_text, start_section, syntax,
+    Block, BookProbe, Content, Document, Section, Span, finish_flow, spans_have_text, spans_text,
+    start_section, syntax,
 };
 use crate::model::Format;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub fn load(path: &Path) -> Result<Document, String> {
@@ -16,7 +17,7 @@ pub fn load(path: &Path) -> Result<Document, String> {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_HEADING_ATTRIBUTES;
-    let parser = Parser::new_ext(&body, options);
+    let parser = Parser::new_ext(body.as_ref(), options);
     let mut builder = Builder::new(path);
     for event in parser {
         builder.event(event);
@@ -50,20 +51,19 @@ struct FrontMatter {
     author: Option<String>,
 }
 
-fn split_frontmatter(input: &str) -> (FrontMatter, String) {
+fn split_frontmatter(input: &str) -> (FrontMatter, Cow<'_, str>) {
     let mut meta = FrontMatter {
         title: None,
         author: None,
     };
     let normalized = input.strip_prefix('\u{feff}').unwrap_or(input);
     if !normalized.starts_with("---\n") && !normalized.starts_with("---\r\n") {
-        return (meta, normalized.to_string());
+        return (meta, Cow::Borrowed(normalized));
     }
     let mut lines = normalized.lines();
     let _ = lines.next();
     let mut consumed = 1usize;
     let mut found_end = false;
-    let mut skip = Vec::new();
     for (offset, line) in lines.enumerate() {
         let trimmed = line.trim();
         if trimmed == "---" {
@@ -85,7 +85,6 @@ fn split_frontmatter(input: &str) -> (FrontMatter, String) {
                 }
             }
         }
-        skip.push(line);
     }
     if !found_end {
         return (
@@ -93,7 +92,7 @@ fn split_frontmatter(input: &str) -> (FrontMatter, String) {
                 title: None,
                 author: None,
             },
-            normalized.to_string(),
+            Cow::Borrowed(normalized),
         );
     }
     let body: String = normalized
@@ -101,7 +100,7 @@ fn split_frontmatter(input: &str) -> (FrontMatter, String) {
         .skip(consumed)
         .collect::<Vec<_>>()
         .join("\n");
-    (meta, body)
+    (meta, Cow::Owned(body))
 }
 
 #[derive(Clone)]
@@ -463,7 +462,7 @@ impl Builder {
             return;
         }
         let spans = std::mem::take(&mut self.spans);
-        if spans_text(&spans).trim().is_empty() {
+        if !spans_have_text(&spans) {
             return;
         }
         if let Some(item) = self.items.last_mut() {
@@ -536,13 +535,9 @@ impl Builder {
                 spans,
             });
         }
-        if self.table.is_some() {
-            self.table = None;
-        }
         let mut flow = finish_flow(self.sections, self.current);
         super::links::annotate_flow_bare_urls(&mut flow);
         let toc = flow.toc.clone();
-        let search_text = make_search_text_flow(&flow);
         let title = meta
             .title
             .or(self.first_h1.clone())
@@ -555,7 +550,7 @@ impl Builder {
             format: Format::Markdown,
             content: Content::Flow(flow),
             toc,
-            search_text,
+            search_text: Vec::new(),
         })
     }
 }

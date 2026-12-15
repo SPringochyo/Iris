@@ -152,13 +152,14 @@ const HEADER_HEIGHT: f32 = 62.0;
 const FOOTER_HEIGHT: f32 = 48.0;
 const PANEL_WIDTH: f32 = 396.0;
 
+type PageBoundsList = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+
 pub(crate) fn render_reader(
     app: &mut IrisApp,
     window: &mut Window,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
     let palette = app.palette();
-    let settings = app.library.settings.clone();
 
     app.flush_gpu_image_drops(window);
 
@@ -202,30 +203,24 @@ pub(crate) fn render_reader(
     let Some(reader) = app.reader.as_ref() else {
         return render_loading(app, &palette, cx);
     };
+    let settings = &app.library.settings;
     let book = app.book_by_id(reader.book_id);
     let title = book
-        .map(|book| book.title.clone())
+        .map(|book| book.title.as_str())
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| tr("Без названия", "Untitled").to_string());
-    let author = book.map(|book| book.author.clone()).unwrap_or_default();
+        .unwrap_or_else(|| tr("Без названия", "Untitled"));
+    let author = book.map(|book| book.author.as_str()).unwrap_or("");
     let format = book.map(|book| book.format).unwrap_or(Format::Txt);
-    let bookmarks = book.map(|book| book.bookmarks.clone()).unwrap_or_default();
+    let bookmarks: &[Bookmark] = book.map(|book| book.bookmarks.as_slice()).unwrap_or(&[]);
     let progress = compute_progress(reader).0;
     let panel = reader.panel;
     let blocked = panel != ReaderPanel::None || app.settings_open || app.book_menu.is_some();
 
     let presentation = reader.presentation;
-    let subtitle = reader_subtitle(reader, &author, format);
+    let subtitle = reader_subtitle(reader, author, format);
     let header = (!presentation).then(|| {
         render_header(
-            &palette,
-            &title,
-            &subtitle,
-            format,
-            panel,
-            bookmarks.as_slice(),
-            reader,
-            cx,
+            &palette, title, &subtitle, format, panel, bookmarks, reader, cx,
         )
     });
 
@@ -237,11 +232,11 @@ pub(crate) fn render_reader(
                 app,
                 reader,
                 flow,
-                &settings,
+                settings,
                 &palette,
                 matcher_of(reader),
-                &title,
-                &author,
+                title,
+                author,
                 window.viewport_size().width.as_f32(),
                 blocked,
                 cx,
@@ -273,7 +268,7 @@ pub(crate) fn render_reader(
         })
         .child(content);
     let footer =
-        (!presentation).then(|| render_footer(reader, &palette, progress, &settings, blocked, cx));
+        (!presentation).then(|| render_footer(reader, &palette, progress, settings, blocked, cx));
     let pan_bounds = content_bounds.clone();
 
     let mut root = div()
@@ -340,7 +335,7 @@ pub(crate) fn render_reader(
             app,
             reader,
             &palette,
-            &bookmarks,
+            bookmarks,
             panel_bounds,
             cx,
         ));
@@ -489,6 +484,7 @@ fn reader_subtitle(reader: &ReaderState, author: &str, format: Format) -> String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_header(
     palette: &Palette,
     title: &str,
@@ -1008,7 +1004,6 @@ fn render_block(
     let selected = crate::app::selected_flow_range(reader, key);
     let weak_down = cx.entity().downgrade();
     let weak_move = weak_down.clone();
-    let weak_up = weak_down.clone();
     let key_down = key;
     let key_move = key;
     let on_down = move |offset: usize, window: &mut Window, cx: &mut gpui::App| {
@@ -1020,12 +1015,6 @@ fn render_block(
     let on_move = move |offset: usize, window: &mut Window, cx: &mut gpui::App| {
         let _ = weak_move.update(cx, |app, cx| {
             app.extend_flow_selection(key_move, offset, cx);
-            let _ = window;
-        });
-    };
-    let on_up = move |window: &mut Window, cx: &mut gpui::App| {
-        let _ = weak_up.update(cx, |app, cx| {
-            app.finish_flow_selection(cx);
             let _ = window;
         });
     };
@@ -1067,7 +1056,6 @@ fn render_block(
                     .with_selection(selected.clone()),
                     on_down,
                     on_move,
-                    on_up,
                 ))
                 .into_any_element()
         }
@@ -1082,7 +1070,6 @@ fn render_block(
                     .with_selection(selected.clone()),
                 on_down,
                 on_move,
-                on_up,
             ))
             .into_any_element(),
         Block::Quote { spans } => div()
@@ -1111,7 +1098,6 @@ fn render_block(
                             .with_selection(selected.clone()),
                         on_down,
                         on_move,
-                        on_up,
                     )),
             )
             .into_any_element(),
@@ -1152,7 +1138,6 @@ fn render_block(
                         .with_selection(selected.clone()),
                     on_down,
                     on_move,
-                    on_up,
                 ))
                 .into_any_element()
         }
@@ -1378,7 +1363,7 @@ fn wrap_selectable_page(
     page_index: usize,
     page_el: Div,
     has_words: bool,
-    bounds_sink: Option<Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>>,
+    bounds_sink: Option<PageBoundsList>,
     out_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &mut Context<IrisApp>,
 ) -> Div {
@@ -1471,8 +1456,7 @@ fn render_fixed_continuous(
     let scroll_h = (viewport.height.as_f32() - 110.0 * ui_scale).max(280.0);
     let (window_start, window_end) =
         IrisApp::continuous_visible_window(current, fixed.page_count, scroll_h, page_h, gap_y);
-    let visible_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let visible_bounds: PageBoundsList = Rc::new(RefCell::new(Vec::new()));
     let mut pages = div()
         .w(px(frame_w))
         .py(px(pad_y))
@@ -1762,6 +1746,7 @@ fn render_page_image(
             add_page_selection_overlay(page, reader, page_index, display_w, display_h, palette);
         let page =
             add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
+
         let has_words = reader
             .page_words_cache
             .get(&page_index)
@@ -1945,7 +1930,7 @@ fn render_slide_card(
             div()
                 .flex_1()
                 .min_h(px(0.))
-                .children((!slide.lines.is_empty()).then(|| lines)),
+                .children((!slide.lines.is_empty()).then_some(lines)),
         )
         .child(
             div()
@@ -2106,10 +2091,10 @@ fn render_sheets(
     };
     let matcher = reader.search_matcher.as_ref();
     let zoom = reader.zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
-    let max_cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0).min(24);
+    let max_cols_all = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
+    let max_cols = max_cols_all.min(24);
     let visible_rows = sheet.rows.len().min(400);
-    let truncated = sheet.rows.len() > visible_rows
-        || max_cols < sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
+    let truncated = sheet.rows.len() > visible_rows || max_cols < max_cols_all;
     let selection_bounds = reader.sheet_selection.map(|selection| {
         (
             selection.anchor.row.min(selection.focus.row),
@@ -2168,6 +2153,30 @@ fn render_sheets(
     let gutter = 56.0 * zoom;
     let header_h = 30.0 * zoom;
     let row_h = 28.0 * zoom;
+    let viewport_h = {
+        let bounds_h = reader.sheet_scroll.bounds().size.height.as_f32();
+        if bounds_h > 1.0 {
+            bounds_h
+        } else {
+            let ui_scale = crate::ui::metrics::scale();
+            (reader.viewport_size.height.as_f32() - 110.0 * ui_scale).max(200.0)
+        }
+    };
+    let scroll_top = (-reader.sheet_scroll.offset().y.as_f32()).max(0.0);
+    let row_step = row_h.max(1.0);
+    let first_visible_row = if scroll_top > header_h {
+        ((scroll_top - header_h) / row_step).floor() as usize
+    } else {
+        0
+    };
+    let rows_in_view = ((viewport_h / row_step).ceil() as usize)
+        .saturating_add(2)
+        .max(1);
+    let row_start = first_visible_row.saturating_sub(1).min(visible_rows);
+    let row_end = first_visible_row
+        .saturating_add(rows_in_view)
+        .saturating_add(1)
+        .min(visible_rows);
     let cell_width =
         (((viewport_width - gutter - 48.0) / max_cols.max(1) as f32).clamp(104.0, 180.0)) * zoom;
     let mut grid = div()
@@ -2208,8 +2217,11 @@ fn render_sheets(
         );
     }
     grid = grid.child(header_row);
+    if row_start > 0 {
+        grid = grid.child(div().w_full().flex_none().h(px(row_start as f32 * row_h)));
+    }
 
-    for row_index in 0..visible_rows {
+    for row_index in row_start..row_end {
         let Some(row) = sheet.rows.get(row_index) else {
             continue;
         };
@@ -2239,24 +2251,26 @@ fn render_sheets(
         );
         for column in 0..max_cols {
             let cell = row.get(column);
-            let text = cell.map(|cell| cell.text.clone()).unwrap_or_default();
-            let link = cell.and_then(|cell| cell.link.clone());
+            let text = cell.map(|cell| cell.text.as_str()).unwrap_or("");
+            let link = cell.and_then(|cell| cell.link.as_deref());
             let numeric = cell.is_some_and(|cell| cell.numeric);
             let cell_text = if let Some(link) = link {
                 crate::ui::text::rich_text(
                     &[Span {
-                        text: text.clone(),
-                        link: Some(link),
+                        text: text.to_string(),
+                        link: Some(link.to_string()),
                         ..Span::default()
                     }],
                     RichStyle::body(palette, MONO, 10.5 * zoom, row_h)
                         .with_color(palette.reading_text),
                 )
                 .into_any_element()
+            } else if text.is_empty() {
+                div().into_any_element()
             } else {
-                div().child(text.clone()).into_any_element()
+                div().child(text.to_string()).into_any_element()
             };
-            let highlighted = matcher.is_some_and(|m| m.is_match(&text));
+            let highlighted = matcher.is_some_and(|m| m.is_match(text));
             let selected =
                 selection_bounds.is_some_and(|(row_start, row_end, col_start, col_end, _, _)| {
                     row_index >= row_start
@@ -2268,9 +2282,7 @@ fn render_sheets(
                 .is_some_and(|(_, _, _, _, row, col)| row == row_index && col == column);
             row_el = row_el.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "sheet-cell-{row_index}-{column}"
-                    )))
+                    .id(("sheet-cell", row_index * 1024 + column))
                     .w(px(cell_width))
                     .h(px(row_h))
                     .flex_none()
@@ -2317,6 +2329,14 @@ fn render_sheets(
             );
         }
         grid = grid.child(row_el);
+    }
+    if row_end < visible_rows {
+        grid = grid.child(
+            div()
+                .w_full()
+                .flex_none()
+                .h(px((visible_rows - row_end) as f32 * row_h)),
+        );
     }
 
     let note = truncated.then(|| {
@@ -2379,6 +2399,7 @@ fn render_sheets(
                         this.jump_to_sheet(reader.sheet_index - 1, cx);
                         cx.stop_propagation();
                     }
+                    cx.notify();
                 }))
                 .px(px(16.))
                 .pt(px(10.))

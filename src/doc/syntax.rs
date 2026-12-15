@@ -2,10 +2,17 @@
 //! into the reader's format-neutral `Span` runs.
 
 use super::{Span, SyntaxKind};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::LazyLock;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+thread_local! {
+    static SCOPE_KIND_CACHE: RefCell<HashMap<Scope, Option<SyntaxKind>>> =
+        RefCell::new(HashMap::new());
+}
 
 pub fn highlight(code: &str, hint: Option<&str>) -> Vec<Span> {
     let syntax = hint
@@ -16,7 +23,6 @@ pub fn highlight(code: &str, hint: Option<&str>) -> Vec<Span> {
     let mut parser = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut spans: Vec<Span> = Vec::new();
-    let mut scratch = String::new();
 
     for line in syntect::util::LinesWithEndings::from(code) {
         let ops = match parser.parse_line(line, &SYNTAXES) {
@@ -42,7 +48,6 @@ pub fn highlight(code: &str, hint: Option<&str>) -> Vec<Span> {
             let kind = classify(&stack);
             push_span(&mut spans, text, kind);
         }
-        scratch.clear();
     }
 
     if spans.is_empty() {
@@ -69,61 +74,79 @@ fn push_span(spans: &mut Vec<Span>, text: &str, kind: SyntaxKind) {
 }
 
 fn classify(stack: &ScopeStack) -> SyntaxKind {
-    for scope in stack.as_slice().iter().rev() {
-        let name = scope.to_string();
-        if name.contains("comment") {
-            return SyntaxKind::Comment;
-        }
-        if name.contains("string") || name.contains("regexp") {
-            return SyntaxKind::String;
-        }
-        if name.contains("constant.numeric") {
-            return SyntaxKind::Number;
-        }
-        if name.contains("constant.character")
-            || name.contains("constant.language")
-            || name.contains("constant.other")
-        {
-            return SyntaxKind::Macro;
-        }
-        if name.contains("entity.name.function")
-            || name.contains("support.function")
-            || name.contains("entity.name.method")
-        {
-            return SyntaxKind::Function;
-        }
-        if name.contains("entity.name.type")
-            || name.contains("entity.name.class")
-            || name.contains("support.type")
-            || name.contains("support.class")
-            || name.contains("entity.other.inherited-class")
-        {
-            return SyntaxKind::Type;
-        }
-        if name.contains("meta.preprocessor")
-            || name.contains("entity.name.macro")
-            || name.contains("keyword.other.unit")
-        {
-            return SyntaxKind::Macro;
-        }
-        if name.contains("entity.other.attribute")
-            || name.contains("entity.name.tag")
-            || name.contains("support.attribute")
-        {
-            return SyntaxKind::Attribute;
-        }
-        if name.contains("keyword")
-            || name.contains("storage.modifier")
-            || name.contains("storage.type")
-        {
-            return SyntaxKind::Keyword;
-        }
-        if name.contains("variable") {
-            return SyntaxKind::Plain;
-        }
-        if name.contains("punctuation") {
-            return SyntaxKind::Punctuation;
+    for &scope in stack.as_slice().iter().rev() {
+        if let Some(kind) = classify_scope(scope) {
+            return kind;
         }
     }
     SyntaxKind::Plain
+}
+
+fn classify_scope(scope: Scope) -> Option<SyntaxKind> {
+    SCOPE_KIND_CACHE.with(|cache| {
+        if let Some(cached) = cache.borrow().get(&scope).copied() {
+            return cached;
+        }
+        let name = scope.build_string();
+        let kind = classify_scope_name(&name);
+        cache.borrow_mut().insert(scope, kind);
+        kind
+    })
+}
+
+fn classify_scope_name(name: &str) -> Option<SyntaxKind> {
+    if name.contains("comment") {
+        return Some(SyntaxKind::Comment);
+    }
+    if name.contains("string") || name.contains("regexp") {
+        return Some(SyntaxKind::String);
+    }
+    if name.contains("constant.numeric") {
+        return Some(SyntaxKind::Number);
+    }
+    if name.contains("constant.character")
+        || name.contains("constant.language")
+        || name.contains("constant.other")
+    {
+        return Some(SyntaxKind::Macro);
+    }
+    if name.contains("entity.name.function")
+        || name.contains("support.function")
+        || name.contains("entity.name.method")
+    {
+        return Some(SyntaxKind::Function);
+    }
+    if name.contains("entity.name.type")
+        || name.contains("entity.name.class")
+        || name.contains("support.type")
+        || name.contains("support.class")
+        || name.contains("entity.other.inherited-class")
+    {
+        return Some(SyntaxKind::Type);
+    }
+    if name.contains("meta.preprocessor")
+        || name.contains("entity.name.macro")
+        || name.contains("keyword.other.unit")
+    {
+        return Some(SyntaxKind::Macro);
+    }
+    if name.contains("entity.other.attribute")
+        || name.contains("entity.name.tag")
+        || name.contains("support.attribute")
+    {
+        return Some(SyntaxKind::Attribute);
+    }
+    if name.contains("keyword")
+        || name.contains("storage.modifier")
+        || name.contains("storage.type")
+    {
+        return Some(SyntaxKind::Keyword);
+    }
+    if name.contains("variable") {
+        return Some(SyntaxKind::Plain);
+    }
+    if name.contains("punctuation") {
+        return Some(SyntaxKind::Punctuation);
+    }
+    None
 }

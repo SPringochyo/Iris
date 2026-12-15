@@ -155,21 +155,24 @@ fn bookmark_page(url: &str) -> Option<usize> {
         return None;
     }
     if let Some((_, rest)) = trimmed.split_once("page=") {
-        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        if let Ok(page) = digits.parse::<usize>() {
+        let len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if len > 0
+            && let Ok(page) = rest[..len].parse::<usize>()
+        {
             return page.checked_sub(1);
         }
     }
-    let digits: String = trimmed
-        .chars()
-        .rev()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let page = digits.parse::<usize>().ok()?;
-    page.checked_sub(1)
+    let start = trimmed
+        .bytes()
+        .rposition(|byte| !byte.is_ascii_digit())
+        .map_or(0, |index| index + 1);
+    if start >= trimmed.len() {
+        return None;
+    }
+    trimmed[start..].parse::<usize>().ok()?.checked_sub(1)
 }
 
 /// Extracts clickable link regions from DjVu annotations.
@@ -404,13 +407,6 @@ fn collect_line_words(
     }
 }
 
-pub fn page_cache_path(path: &Path, page: usize, width: u32) -> PathBuf {
-    data_root()
-        .join("cache/pages")
-        .join(format!("{:016x}", stable_id(path)))
-        .join(format!("djvu-{:05}-{width}.png", page + 1))
-}
-
 pub fn cover_cache_path(path: &Path) -> PathBuf {
     data_root()
         .join("cache/covers")
@@ -443,44 +439,50 @@ pub fn render_page_image(
     super::pdfium::rgba_in_place_to_render_image(pixmap.width, pixmap.height, pixmap.data)
 }
 
-#[allow(dead_code)]
-pub fn render_page(path: &Path, page: usize, target_width: u32) -> Result<PathBuf, String> {
-    let width = target_width.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH);
-    let out = page_cache_path(path, page, width);
+pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
+    let out = cover_cache_path(path);
     if out.exists() {
+        let _ = super::pdf::downscale_cover_if_oversized(&out, super::pdf::COVER_MAX_DIM);
         return Ok(out);
     }
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| format!("Не удалось создать кэш страниц: {err}"))?;
+            .map_err(|err| format!("Не удалось создать кэш обложек: {err}"))?;
     }
     let doc = open_document(path)?;
-    let page_ref = doc
-        .page(page)
+    let page = doc
+        .page(0)
         .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
-    let page_width = page_ref.display_width().max(1) as f32;
-    let page_height = page_ref.display_height().max(1) as f32;
-    let mut render_width = width;
-    let mut render_height =
-        ((render_width as f32 * page_height / page_width).round() as u32).max(1);
-    if render_height > MAX_TEXTURE_DIM {
-        render_height = MAX_TEXTURE_DIM;
-        render_width = ((render_height as f32 * page_width / page_height).round() as u32).max(1);
+    let page_width = page.display_width().max(1) as f32;
+    let page_height = page.display_height().max(1) as f32;
+    let mut width = 320u32;
+    let mut height = ((width as f32 * page_height / page_width).round() as u32).max(1);
+    if height > super::pdf::COVER_MAX_DIM {
+        height = super::pdf::COVER_MAX_DIM;
+        width = ((height as f32 * page_width / page_height).round() as u32).max(1);
     }
-    let pixmap = page_ref
-        .render_to_size(render_width, render_height)
-        .map_err(|err| format!("Не удалось отрисовать страницу DjVu: {err}"))?;
-    let tmp = out.with_extension("png.tmp");
-    image::save_buffer_with_format(
-        &tmp,
-        &pixmap.data,
-        pixmap.width,
-        pixmap.height,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|err| format!("Не удалось сохранить страницу DjVu: {err}"))?;
-    fs::rename(&tmp, &out).map_err(|err| format!("Не удалось сохранить страницу DjVu: {err}"))?;
+    let pixmap = page
+        .render_to_size(width, height)
+        .map_err(|err| format!("Не удалось отрисовать обложку DjVu: {err}"))?;
+    let tmp = out.with_extension(format!("{}.tmp", super::temp_suffix()));
+    let result = (|| -> Result<(), String> {
+        image::save_buffer_with_format(
+            &tmp,
+            &pixmap.data,
+            pixmap.width,
+            pixmap.height,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .map_err(|err| format!("Не удалось сохранить обложку DjVu: {err}"))?;
+        fs::rename(&tmp, &out)
+            .map_err(|err| format!("Не удалось сохранить обложку DjVu: {err}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
     Ok(out)
 }
 
@@ -524,43 +526,13 @@ mod tests {
         assert_eq!(bbox, (10, 10, 20, 30));
         assert!(shape_bbox(&Shape::Line(1, 2, 2, 2)).is_none());
     }
-}
 
-pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
-    let out = cover_cache_path(path);
-    if out.exists() {
-        let _ = super::pdf::downscale_cover_if_oversized(&out, super::pdf::COVER_MAX_DIM);
-        return Ok(out);
+    #[test]
+    fn bookmark_page_parses_page_fragments_without_allocating() {
+        assert_eq!(bookmark_page("#page=2"), Some(1));
+        assert_eq!(bookmark_page("#page=12abc"), Some(11));
+        assert_eq!(bookmark_page("#3"), Some(2));
+        assert_eq!(bookmark_page("#page=0"), None);
+        assert_eq!(bookmark_page("chapter"), None);
     }
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Не удалось создать кэш обложек: {err}"))?;
-    }
-    let doc = open_document(path)?;
-    let page = doc
-        .page(0)
-        .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
-    let page_width = page.display_width().max(1) as f32;
-    let page_height = page.display_height().max(1) as f32;
-    let mut width = 320u32;
-    let mut height = ((width as f32 * page_height / page_width).round() as u32).max(1);
-    if height > super::pdf::COVER_MAX_DIM {
-        height = super::pdf::COVER_MAX_DIM;
-        width = ((height as f32 * page_width / page_height).round() as u32).max(1);
-    }
-    let pixmap = page
-        .render_to_size(width, height)
-        .map_err(|err| format!("Не удалось отрисовать обложку DjVu: {err}"))?;
-    let tmp = out.with_extension("png.tmp");
-    image::save_buffer_with_format(
-        &tmp,
-        &pixmap.data,
-        pixmap.width,
-        pixmap.height,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|err| format!("Не удалось сохранить обложку DjVu: {err}"))?;
-    fs::rename(&tmp, &out).map_err(|err| format!("Не удалось сохранить обложку DjVu: {err}"))?;
-    Ok(out)
 }
