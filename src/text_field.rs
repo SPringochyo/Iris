@@ -690,9 +690,11 @@ impl Render for TextField {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w_full()
+            .min_w(px(0.))
             .h(px(22.))
             .flex()
             .items_center()
+            .overflow_hidden()
             .key_context("IrisTextField")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
