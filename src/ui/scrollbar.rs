@@ -55,8 +55,7 @@ pub(crate) fn vertical_scrollbar(
             }
         },
         move |bounds, hitbox: Option<Hitbox>, window, _| {
-            let Some((max_y, thumb_top, thumb_h, travel, track_top)) =
-                vertical_metrics(bounds, &handle)
+            let Some((max_y, thumb_top, _, travel, track_top)) = vertical_metrics(bounds, &handle)
             else {
                 *drag_offset.borrow_mut() = None;
                 return;
@@ -66,31 +65,45 @@ pub(crate) fn vertical_scrollbar(
             }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
-            let bar_w = if hovered || dragging { 7.0 } else { 6.0 };
-            let bar_x = bounds.right().as_f32() - bar_w - 3.0;
-            let track_bounds = Bounds::new(
-                point(gpui::px(bar_x), bounds.top()),
-                size(gpui::px(bar_w), bounds.size.height),
-            );
-            let thumb_bounds = Bounds::new(
-                point(gpui::px(bar_x), gpui::px(thumb_top)),
-                size(gpui::px(bar_w), gpui::px(thumb_h)),
-            );
-            let radius = Corners::all(gpui::px(bar_w * 0.5));
-            let track_color = if hovered || dragging {
-                palette.border.opacity(0.15)
+            const BEAD: f32 = 12.0;
+            let track_h = bounds.size.height.as_f32();
+            let travel_center = (track_h - BEAD).max(0.0);
+            let frac = if travel > 0.0 {
+                ((thumb_top - track_top) / travel).clamp(0.0, 1.0)
             } else {
-                palette.border.opacity(0.0)
+                0.0
             };
-            let thumb_color = if dragging {
+            let center_x = bounds.right().as_f32() - 8.0;
+            let thread_w = if hovered || dragging { 2.5 } else { 1.5 };
+            let thread_bounds = Bounds::new(
+                point(gpui::px(center_x - thread_w * 0.5), bounds.top()),
+                size(gpui::px(thread_w), bounds.size.height),
+            );
+            let thread_color = if hovered || dragging {
+                palette.border_strong.opacity(0.60)
+            } else {
+                palette.border_strong.opacity(0.28)
+            };
+            window.paint_quad(
+                fill(thread_bounds, thread_color)
+                    .corner_radii(Corners::all(gpui::px(thread_w * 0.5))),
+            );
+            let bead_cy = track_top + BEAD * 0.5 + frac * travel_center;
+            let bead_bounds = Bounds::new(
+                point(
+                    gpui::px(center_x - BEAD * 0.5),
+                    gpui::px(bead_cy - BEAD * 0.5),
+                ),
+                size(gpui::px(BEAD), gpui::px(BEAD)),
+            );
+            let bead_color = if dragging || hovered {
                 palette.accent
-            } else if hovered {
-                palette.border_strong.opacity(0.90)
             } else {
-                palette.border_strong.opacity(0.72)
+                palette.border_strong
             };
-            window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
-            window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
+            window.paint_quad(
+                fill(bead_bounds, bead_color).corner_radii(Corners::all(gpui::px(BEAD * 0.5))),
+            );
 
             if blocked {
                 *drag_offset.borrow_mut() = None;
@@ -105,18 +118,27 @@ pub(crate) fn vertical_scrollbar(
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
                         && hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window))
-                        && let Some((max_y, thumb_top, thumb_h, travel, track_top)) =
+                        && let Some((max_y, thumb_top, _, travel, track_top)) =
                             vertical_metrics(bounds, &handle)
                     {
-                        let click_y = event.position.y.as_f32();
-                        if click_y >= thumb_top && click_y <= thumb_top + thumb_h {
-                            *drag_offset.borrow_mut() = Some(click_y - thumb_top);
+                        const BEAD: f32 = 12.0;
+                        let track_h = bounds.size.height.as_f32();
+                        let travel_center = (track_h - BEAD).max(0.0);
+                        let frac = if travel > 0.0 {
+                            ((thumb_top - track_top) / travel).clamp(0.0, 1.0)
                         } else {
-                            let grab = thumb_h * 0.5;
-                            *drag_offset.borrow_mut() = Some(grab);
-                            let target_top = (click_y - track_top - grab).clamp(0.0, travel);
-                            let frac = if travel > 0.0 {
-                                target_top / travel
+                            0.0
+                        };
+                        let bead_cy = track_top + BEAD * 0.5 + frac * travel_center;
+                        let click_y = event.position.y.as_f32();
+                        if (click_y - bead_cy).abs() <= BEAD * 0.5 {
+                            *drag_offset.borrow_mut() = Some(click_y - bead_cy);
+                        } else {
+                            *drag_offset.borrow_mut() = Some(0.0);
+                            let center = click_y
+                                .clamp(track_top + BEAD * 0.5, track_top + track_h - BEAD * 0.5);
+                            let frac = if travel_center > 0.0 {
+                                ((center - track_top - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
@@ -141,10 +163,13 @@ pub(crate) fn vertical_scrollbar(
                     if event.pressed_button == Some(MouseButton::Left)
                         && let Some(grab) = *drag_offset.borrow()
                     {
-                        let target_top =
-                            (event.position.y.as_f32() - track_top - grab).clamp(0.0, travel);
-                        let frac = if travel > 0.0 {
-                            target_top / travel
+                        const BEAD: f32 = 12.0;
+                        let track_h = bounds.size.height.as_f32();
+                        let travel_center = (track_h - BEAD).max(0.0);
+                        let center = (event.position.y.as_f32() - grab)
+                            .clamp(track_top + BEAD * 0.5, track_top + track_h - BEAD * 0.5);
+                        let frac = if travel_center > 0.0 {
+                            ((center - track_top - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
@@ -315,7 +340,7 @@ pub(crate) fn horizontal_reader_scrollbar(
             }
         },
         move |bounds, hitbox: Option<Hitbox>, window, _| {
-            let Some((scrollable, thumb_left, thumb_w, travel, track_left)) =
+            let Some((scrollable, thumb_left, _, travel, track_left)) =
                 horizontal_metrics(bounds, &mode)
             else {
                 *drag_offset.borrow_mut() = None;
@@ -326,41 +351,59 @@ pub(crate) fn horizontal_reader_scrollbar(
             }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
-            let bar_h = if scrollable && (hovered || dragging) {
-                7.0
-            } else {
-                6.0
-            };
-            let bar_y = bounds.top().as_f32() + (bounds.size.height.as_f32() - bar_h) * 0.5;
-            let track_bounds = Bounds::new(
-                point(bounds.left(), gpui::px(bar_y)),
-                size(bounds.size.width, gpui::px(bar_h)),
+            const BEAD: f32 = 12.0;
+            let track_w = bounds.size.width.as_f32();
+            let travel_center = (track_w - BEAD).max(0.0);
+            let pages_or_sheets = matches!(
+                &mode,
+                ReaderBarMode::Pages { .. } | ReaderBarMode::Sheets { .. }
             );
-            let thumb_bounds = Bounds::new(
-                point(gpui::px(thumb_left), gpui::px(bar_y)),
-                size(gpui::px(thumb_w), gpui::px(bar_h)),
-            );
-            let radius = Corners::all(gpui::px(bar_h * 0.5));
-            let track_color = if scrollable && (hovered || dragging) {
-                palette.border.opacity(0.15)
+            let frac = if scrollable {
+                if travel > 0.0 {
+                    ((thumb_left - track_left) / travel).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             } else {
-                palette.border.opacity(0.0)
+                0.5
             };
-            let thumb_color = if !scrollable {
-                if dragging || hovered {
+            let center_y = bounds.top().as_f32() + bounds.size.height.as_f32() * 0.5;
+            let thread_h = if scrollable && (hovered || dragging) {
+                2.5
+            } else {
+                1.5
+            };
+            let thread_bounds = Bounds::new(
+                point(bounds.left(), gpui::px(center_y - thread_h * 0.5)),
+                size(bounds.size.width, gpui::px(thread_h)),
+            );
+            let thread_color = if scrollable && (hovered || dragging) {
+                palette.border_strong.opacity(0.60)
+            } else {
+                palette.border_strong.opacity(0.28)
+            };
+            window.paint_quad(
+                fill(thread_bounds, thread_color)
+                    .corner_radii(Corners::all(gpui::px(thread_h * 0.5))),
+            );
+            if scrollable || pages_or_sheets {
+                let bead_cx = track_left + BEAD * 0.5 + frac * travel_center;
+                let bead_bounds = Bounds::new(
+                    point(
+                        gpui::px(bead_cx - BEAD * 0.5),
+                        gpui::px(center_y - BEAD * 0.5),
+                    ),
+                    size(gpui::px(BEAD), gpui::px(BEAD)),
+                );
+                let bead_color = if !scrollable || dragging || hovered {
                     palette.accent
                 } else {
-                    palette.accent.opacity(0.85)
-                }
-            } else if dragging {
-                palette.accent
-            } else if hovered {
-                palette.border_strong.opacity(0.90)
-            } else {
-                palette.border_strong.opacity(0.72)
-            };
-            window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
-            window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
+                    palette.border_strong
+                };
+                window.paint_quad(
+                    fill(bead_bounds, bead_color).corner_radii(Corners::all(gpui::px(BEAD * 0.5))),
+                );
+            }
 
             if blocked || !scrollable {
                 *drag_offset.borrow_mut() = None;
@@ -376,19 +419,28 @@ pub(crate) fn horizontal_reader_scrollbar(
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
                         && hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window))
-                        && let Some((true, thumb_left, thumb_w, travel, track_left)) =
+                        && let Some((true, thumb_left, _, travel, track_left)) =
                             horizontal_metrics(bounds, &mode)
                     {
+                        const BEAD: f32 = 12.0;
+                        let track_w = bounds.size.width.as_f32();
+                        let travel_center = (track_w - BEAD).max(0.0);
+                        let frac = if travel > 0.0 {
+                            ((thumb_left - track_left) / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let bead_cx = track_left + BEAD * 0.5 + frac * travel_center;
                         let click_x = event.position.x.as_f32();
-                        if click_x >= thumb_left && click_x <= thumb_left + thumb_w {
-                            *drag_offset.borrow_mut() = Some(click_x - thumb_left);
+                        if (click_x - bead_cx).abs() <= BEAD * 0.5 {
+                            *drag_offset.borrow_mut() = Some(click_x - bead_cx);
                             window.refresh();
                         } else {
-                            let grab = thumb_w * 0.5;
-                            *drag_offset.borrow_mut() = Some(grab);
-                            let target_left = (click_x - track_left - grab).clamp(0.0, travel);
-                            let frac = if travel > 0.0 {
-                                target_left / travel
+                            *drag_offset.borrow_mut() = Some(0.0);
+                            let center = click_x
+                                .clamp(track_left + BEAD * 0.5, track_left + track_w - BEAD * 0.5);
+                            let frac = if travel_center > 0.0 {
+                                ((center - track_left - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
@@ -412,10 +464,13 @@ pub(crate) fn horizontal_reader_scrollbar(
                     if event.pressed_button == Some(MouseButton::Left)
                         && let Some(grab) = *drag_offset.borrow()
                     {
-                        let target_left =
-                            (event.position.x.as_f32() - track_left - grab).clamp(0.0, travel);
-                        let frac = if travel > 0.0 {
-                            target_left / travel
+                        const BEAD: f32 = 12.0;
+                        let track_w = bounds.size.width.as_f32();
+                        let travel_center = (track_w - BEAD).max(0.0);
+                        let center = (event.position.x.as_f32() - grab)
+                            .clamp(track_left + BEAD * 0.5, track_left + track_w - BEAD * 0.5);
+                        let frac = if travel_center > 0.0 {
+                            ((center - track_left - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
@@ -557,7 +612,7 @@ pub(crate) fn horizontal_content_scrollbar(
             }
         },
         move |bounds, hitbox: Option<Hitbox>, window, _| {
-            let Some((max_x, thumb_left, thumb_w, travel, track_left)) =
+            let Some((max_x, thumb_left, _, travel, track_left)) =
                 content_horizontal_metrics(bounds, &target)
             else {
                 *drag_offset.borrow_mut() = None;
@@ -568,31 +623,45 @@ pub(crate) fn horizontal_content_scrollbar(
             }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
-            let bar_h = if hovered || dragging { 7.0 } else { 6.0 };
-            let bar_y = bounds.bottom().as_f32() - bar_h - 3.0;
-            let track_bounds = Bounds::new(
-                point(bounds.left(), gpui::px(bar_y)),
-                size(bounds.size.width, gpui::px(bar_h)),
-            );
-            let thumb_bounds = Bounds::new(
-                point(gpui::px(thumb_left), gpui::px(bar_y)),
-                size(gpui::px(thumb_w), gpui::px(bar_h)),
-            );
-            let radius = Corners::all(gpui::px(bar_h * 0.5));
-            let track_color = if hovered || dragging {
-                palette.border.opacity(0.15)
+            const BEAD: f32 = 12.0;
+            let track_w = bounds.size.width.as_f32();
+            let travel_center = (track_w - BEAD).max(0.0);
+            let frac = if travel > 0.0 {
+                ((thumb_left - track_left) / travel).clamp(0.0, 1.0)
             } else {
-                palette.border.opacity(0.0)
+                0.0
             };
-            let thumb_color = if dragging {
+            let center_y = bounds.top().as_f32() + bounds.size.height.as_f32() * 0.5;
+            let thread_h = if hovered || dragging { 2.5 } else { 1.5 };
+            let thread_bounds = Bounds::new(
+                point(bounds.left(), gpui::px(center_y - thread_h * 0.5)),
+                size(bounds.size.width, gpui::px(thread_h)),
+            );
+            let thread_color = if hovered || dragging {
+                palette.border_strong.opacity(0.60)
+            } else {
+                palette.border_strong.opacity(0.28)
+            };
+            window.paint_quad(
+                fill(thread_bounds, thread_color)
+                    .corner_radii(Corners::all(gpui::px(thread_h * 0.5))),
+            );
+            let bead_cx = track_left + BEAD * 0.5 + frac * travel_center;
+            let bead_bounds = Bounds::new(
+                point(
+                    gpui::px(bead_cx - BEAD * 0.5),
+                    gpui::px(center_y - BEAD * 0.5),
+                ),
+                size(gpui::px(BEAD), gpui::px(BEAD)),
+            );
+            let bead_color = if dragging || hovered {
                 palette.accent
-            } else if hovered {
-                palette.border_strong.opacity(0.90)
             } else {
-                palette.border_strong.opacity(0.72)
+                palette.border_strong
             };
-            window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
-            window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
+            window.paint_quad(
+                fill(bead_bounds, bead_color).corner_radii(Corners::all(gpui::px(BEAD * 0.5))),
+            );
 
             if blocked {
                 *drag_offset.borrow_mut() = None;
@@ -607,19 +676,28 @@ pub(crate) fn horizontal_content_scrollbar(
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
                         && hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window))
-                        && let Some((max_x, thumb_left, thumb_w, travel, track_left)) =
+                        && let Some((max_x, thumb_left, _, travel, track_left)) =
                             content_horizontal_metrics(bounds, &target)
                     {
+                        const BEAD: f32 = 12.0;
+                        let track_w = bounds.size.width.as_f32();
+                        let travel_center = (track_w - BEAD).max(0.0);
+                        let frac = if travel > 0.0 {
+                            ((thumb_left - track_left) / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let bead_cx = track_left + BEAD * 0.5 + frac * travel_center;
                         let click_x = event.position.x.as_f32();
-                        if click_x >= thumb_left && click_x <= thumb_left + thumb_w {
-                            *drag_offset.borrow_mut() = Some(click_x - thumb_left);
+                        if (click_x - bead_cx).abs() <= BEAD * 0.5 {
+                            *drag_offset.borrow_mut() = Some(click_x - bead_cx);
                             window.refresh();
                         } else {
-                            let grab = thumb_w * 0.5;
-                            *drag_offset.borrow_mut() = Some(grab);
-                            let target_left = (click_x - track_left - grab).clamp(0.0, travel);
-                            let frac = if travel > 0.0 {
-                                target_left / travel
+                            *drag_offset.borrow_mut() = Some(0.0);
+                            let center = click_x
+                                .clamp(track_left + BEAD * 0.5, track_left + track_w - BEAD * 0.5);
+                            let frac = if travel_center > 0.0 {
+                                ((center - track_left - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
@@ -642,10 +720,13 @@ pub(crate) fn horizontal_content_scrollbar(
                     if event.pressed_button == Some(MouseButton::Left)
                         && let Some(grab) = *drag_offset.borrow()
                     {
-                        let target_left =
-                            (event.position.x.as_f32() - track_left - grab).clamp(0.0, travel);
-                        let frac = if travel > 0.0 {
-                            target_left / travel
+                        const BEAD: f32 = 12.0;
+                        let track_w = bounds.size.width.as_f32();
+                        let travel_center = (track_w - BEAD).max(0.0);
+                        let center = (event.position.x.as_f32() - grab)
+                            .clamp(track_left + BEAD * 0.5, track_left + track_w - BEAD * 0.5);
+                        let frac = if travel_center > 0.0 {
+                            ((center - track_left - BEAD * 0.5) / travel_center).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
