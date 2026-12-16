@@ -21,7 +21,7 @@ use crate::model::{Format, SortMode, ViewMode, human_size_for, relative_time_for
 use crate::theme::{MONO, Palette, SERIF, ui_font};
 use crate::ui::{
     ButtonKind, action_button, avatar, book_cover, divider, format_badge, icon_button, icons,
-    kv_chip, section_title,
+    kv_chip, quiet_icon_button, section_title, style,
 };
 
 const SIDEBAR_WIDTH: f32 = 238.0;
@@ -104,8 +104,8 @@ fn render_sidebar(
         .w(px(SIDEBAR_WIDTH))
         .h_full()
         .bg(palette.sidebar)
-        .border_r_1()
-        .border_color(palette.border)
+        .border_r(px(style::STROKE))
+        .border_color(palette.border_strong)
         .px(px(16.))
         .py(px(20.))
         .gap(px(4.));
@@ -119,14 +119,15 @@ fn render_sidebar(
             .mb(px(18.))
             .child(
                 div()
-                    .size(px(38.))
-                    .rounded_lg()
+                    .size(px(34.))
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
                     .bg(palette.accent)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .shadow_sm()
-                    .child(crate::ui::icon(icons::BOOK_OPEN, 22.0, white())),
+                    .child(crate::ui::icon(icons::BOOK_OPEN, 20.0, palette.on_accent)),
             )
             .child(
                 div()
@@ -163,15 +164,22 @@ fn render_sidebar(
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(32.))
+                    .h(px(style::CONTROL_HEIGHT))
                     .px(px(10.))
-                    .rounded_md()
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
+                    .bg(palette.surface)
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .text_color(palette.text_soft)
-                    .hover(|style| style.bg(palette.hover))
+                    .hover(|style| style.bg(palette.accent_soft))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
-                    .child(crate::ui::icon(icons::FOLDER_PLUS, 16.0, palette.muted))
+                    .child(crate::ui::icon(
+                        icons::FOLDER_PLUS,
+                        16.0,
+                        palette.accent_text,
+                    ))
                     .child(tr("Добавить папку", "Add folder")),
             ),
     );
@@ -244,8 +252,8 @@ fn render_sidebar(
                 .items_center()
                 .gap(px(10.))
                 .h(px(36.))
-                .px(px(12.))
-                .rounded_full()
+                .px(px(10.))
+                .rounded(px(style::RADIUS_CONTROL))
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(palette.muted)
@@ -284,6 +292,7 @@ fn render_sidebar(
         div()
             .px(px(10.))
             .pt(px(8.))
+            .font_family(MONO)
             .text_size(px(9.5))
             .text_color(palette.muted.opacity(0.7))
             .child(concat!("Iris ", env!("CARGO_PKG_VERSION"))),
@@ -299,19 +308,23 @@ fn nav_button(
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let (bg, fg) = if active {
-        (palette.accent_soft, palette.accent)
+    let (bg, fg, hover) = if active {
+        (palette.accent, palette.on_accent, palette.accent_hover)
     } else {
-        (palette.sidebar.opacity(0.0), palette.text_soft)
+        (
+            palette.sidebar.opacity(0.0),
+            palette.text_soft,
+            palette.hover,
+        )
     };
     div()
         .id(id)
         .flex()
         .items_center()
         .gap(px(10.))
-        .h(px(40.))
-        .px(px(12.))
-        .rounded_full()
+        .h(px(style::CONTROL_HEIGHT))
+        .px(px(10.))
+        .rounded(px(style::RADIUS_CONTROL))
         .cursor_pointer()
         .bg(bg)
         .text_color(fg)
@@ -321,9 +334,9 @@ fn nav_button(
         } else {
             FontWeight::NORMAL
         })
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .on_click(on_click)
-        .child(crate::ui::icon(icon_data, 17.0, fg))
+        .child(crate::ui::icon(icon_data, 16.0, fg))
         .child(div().flex_1().child(label))
         .child(
             div()
@@ -343,20 +356,24 @@ fn sidebar_folder_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_remove: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let (bg, fg) = if active {
-        (palette.accent_soft, palette.accent)
+    let (bg, fg, hover) = if active {
+        (palette.accent, palette.on_accent, palette.accent_hover)
     } else {
-        (palette.sidebar.opacity(0.0), palette.text_soft)
+        (
+            palette.sidebar.opacity(0.0),
+            palette.text_soft,
+            palette.hover,
+        )
     };
     div()
         .id(("nav-folder", ix))
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(38.))
-        .pl(px(12.))
-        .pr(px(8.))
-        .rounded_full()
+        .h(px(style::CONTROL_HEIGHT))
+        .pl(px(10.))
+        .pr(px(6.))
+        .rounded(px(style::RADIUS_CONTROL))
         .cursor_pointer()
         .bg(bg)
         .text_color(fg)
@@ -366,7 +383,7 @@ fn sidebar_folder_button(
         } else {
             FontWeight::NORMAL
         })
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .on_click(on_click)
         .child(crate::ui::icon(icons::FOLDER_OPEN, 16.0, fg))
         .child(div().flex_1().min_w(px(0.)).truncate().child(label))
@@ -385,11 +402,21 @@ fn sidebar_folder_button(
                 .items_center()
                 .justify_center()
                 .size(px(20.))
-                .rounded_full()
+                .rounded(px(style::RADIUS_SMALL))
                 .cursor_pointer()
-                .hover(|style| style.bg(palette.surface_soft))
+                .hover(|style| {
+                    style.bg(if active {
+                        palette.accent_hover
+                    } else {
+                        palette.accent_soft
+                    })
+                })
                 .on_click(on_remove)
-                .child(crate::ui::icon(icons::CLOSE, 10.0, palette.muted)),
+                .child(crate::ui::icon(
+                    icons::CLOSE,
+                    10.0,
+                    if active { fg } else { palette.muted },
+                )),
         )
 }
 
@@ -417,6 +444,7 @@ fn render_main(
         .h_full()
         .overflow_hidden();
 
+    main = main.child(crate::ui::backdrop::library_backdrop(palette));
     main = main.child(render_header(
         app,
         stats,
@@ -647,13 +675,13 @@ fn render_header(
             .flex_1()
             .min_w(px(150.))
             .max_w(px(360.))
-            .h(px(40.))
-            .px(px(14.))
-            .rounded_full()
+            .h(px(38.))
+            .px(px(12.))
+            .rounded(px(style::RADIUS_CONTROL))
             .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .child(crate::ui::icon(icons::SEARCH, 16.0, palette.muted))
+            .border(px(style::STROKE_STRONG))
+            .border_color(palette.border_strong)
+            .child(crate::ui::icon(icons::SEARCH, 16.0, palette.accent_text))
             .child(
                 div()
                     .flex_1()
@@ -661,19 +689,18 @@ fn render_header(
                     .child(app.library_search.clone()),
             )
             .children((!query.is_empty()).then(|| {
-                icon_button(
+                quiet_icon_button(
                     "library-search-clear",
                     icons::CLOSE,
                     13.0,
-                    palette.muted,
-                    palette.hover,
+                    palette.text_soft,
+                    palette,
                     cx.listener(|this, _, window, cx| {
                         this.library_search
                             .update(cx, |field, cx| field.clear(window, cx));
                         cx.notify();
                     }),
                 )
-                .size(px(24.))
             }))
     });
 
@@ -702,8 +729,8 @@ fn render_header(
                         "toggle-sidebar",
                         sidebar_icon,
                         17.0,
-                        palette.muted,
-                        palette.hover,
+                        palette.text_soft,
+                        palette,
                         cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
                     )
                     .flex_none(),
@@ -718,8 +745,8 @@ fn render_header(
                             div()
                                 .font_family(ui_font())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(27.))
-                                .line_height(px(32.))
+                                .text_size(px(26.))
+                                .line_height(px(30.))
                                 .text_color(palette.text)
                                 .truncate()
                                 .child(header_title),
@@ -727,8 +754,9 @@ fn render_header(
                         .child(
                             div()
                                 .mt(px(2.))
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
+                                .font_family(MONO)
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
                                 .text_color(
                                     if app.nav == NavSection::Reading && visible_count == 0 {
                                         palette.muted
@@ -751,6 +779,7 @@ fn render_header(
                 .children(app.import.busy.then(|| {
                     div()
                         .mr(px(6.))
+                        .font_family(MONO)
                         .text_size(px(10.5))
                         .text_color(palette.muted)
                         .child(tr("Идёт импорт…", "Importing…"))
@@ -761,13 +790,16 @@ fn render_header(
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .h(px(36.))
-                        .px(px(11.))
-                        .rounded_full()
+                        .h(px(style::CONTROL_HEIGHT))
+                        .px(px(10.))
+                        .rounded(px(style::RADIUS_CONTROL))
+                        .border(px(style::STROKE_STRONG))
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface)
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(palette.text_soft)
-                        .hover(|style| style.bg(palette.hover))
+                        .hover(|style| style.bg(palette.accent_soft))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let index = SortMode::ALL
                                 .iter()
@@ -777,33 +809,39 @@ fn render_header(
                             this.schedule_save(cx);
                             cx.notify();
                         }))
-                        .child(crate::ui::icon(sort_icon, 15.0, palette.muted))
+                        .child(crate::ui::icon(sort_icon, 15.0, palette.accent_text))
                         .child(sort_label),
                 )
-                .child(icon_button(
-                    "toggle-view",
-                    view_icon,
-                    17.0,
-                    palette.muted,
-                    palette.hover,
-                    cx.listener(move |this, _, _, cx| {
-                        this.library.view = if is_grid {
-                            ViewMode::List
-                        } else {
-                            ViewMode::Grid
-                        };
-                        this.schedule_save(cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(icon_button(
-                    "open-global-settings",
-                    icons::SETTINGS,
-                    17.0,
-                    palette.muted,
-                    palette.hover,
-                    cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                )),
+                .child(
+                    icon_button(
+                        "toggle-view",
+                        view_icon,
+                        17.0,
+                        palette.text_soft,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.library.view = if is_grid {
+                                ViewMode::List
+                            } else {
+                                ViewMode::Grid
+                            };
+                            this.schedule_save(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .size(px(style::CONTROL_HEIGHT)),
+                )
+                .child(
+                    icon_button(
+                        "open-global-settings",
+                        icons::SETTINGS,
+                        17.0,
+                        palette.text_soft,
+                        palette,
+                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                    )
+                    .size(px(style::CONTROL_HEIGHT)),
+                ),
         );
 
     div()
@@ -836,19 +874,16 @@ fn render_folder_bar(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>
         .min_w(px(0.));
 
     if can_up {
-        row = row.child(
-            icon_button(
-                "folder-nav-up",
-                icons::ARROW_LEFT,
-                15.0,
-                palette.text_soft,
-                palette.hover,
-                cx.listener(|this, _, _, cx| {
-                    this.navigate_folder_up(cx);
-                }),
-            )
-            .size(px(28.)),
-        );
+        row = row.child(icon_button(
+            "folder-nav-up",
+            icons::ARROW_LEFT,
+            15.0,
+            palette.text_soft,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.navigate_folder_up(cx);
+            }),
+        ));
     }
 
     let mut trail = div()
@@ -870,11 +905,14 @@ fn render_folder_bar(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>
                 div()
                     .px(px(8.))
                     .py(px(4.))
-                    .rounded_md()
+                    .rounded(px(style::RADIUS_SMALL))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
                     .bg(palette.accent_soft)
-                    .text_size(px(12.))
+                    .font_family(MONO)
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.accent)
+                    .text_color(palette.text)
                     .child(name),
             );
         } else {
@@ -883,11 +921,12 @@ fn render_folder_bar(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>
                     .id(("folder-crumb", ix))
                     .px(px(8.))
                     .py(px(4.))
-                    .rounded_md()
+                    .rounded(px(style::RADIUS_SMALL))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .font_family(MONO)
+                    .text_size(px(11.))
                     .text_color(palette.text_soft)
-                    .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                    .hover(|style| style.bg(palette.accent_soft).text_color(palette.text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_subfolder(path.clone(), cx);
                     }))
@@ -905,17 +944,21 @@ fn render_folder_bar(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .h(px(28.))
+                .h(px(30.))
                 .px(px(10.))
-                .rounded_full()
+                .rounded(px(8.))
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
+                .bg(palette.surface)
                 .cursor_pointer()
-                .text_size(px(11.))
+                .font_family(MONO)
+                .text_size(px(10.5))
                 .text_color(palette.text_soft)
-                .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                .hover(|style| style.bg(palette.accent_soft).text_color(palette.text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.rescan_folder(root.clone(), cx);
                 }))
-                .child(crate::ui::icon(icons::REFRESH, 13.0, palette.muted))
+                .child(crate::ui::icon(icons::REFRESH, 13.0, palette.accent_text))
                 .child(tr("Обновить", "Rescan")),
         );
     }
@@ -940,8 +983,9 @@ fn render_filter_bar(
         .pb(px(10.))
         .child(
             div()
+                .font_family(MONO)
                 .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.muted)
                 .child(tr("ФИЛЬТР", "FILTER")),
         );
@@ -971,7 +1015,7 @@ fn render_filter_bar(
         div()
             .id("clear-filter-bar")
             .text_size(px(11.))
-            .text_color(palette.accent)
+            .text_color(palette.accent_text)
             .cursor_pointer()
             .hover(|style| style.underline())
             .on_click(cx.listener(|this, _, _, cx| this.clear_filters(cx)))
@@ -992,11 +1036,13 @@ fn filter_chip(
         .gap(px(6.))
         .h(px(28.))
         .px(px(10.))
-        .rounded_full()
-        .bg(palette.accent_soft)
-        .text_color(palette.accent)
+        .rounded(px(8.))
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
+        .bg(palette.accent)
+        .text_color(palette.on_accent)
         .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
         .child(label)
         .child(
             div()
@@ -1004,12 +1050,12 @@ fn filter_chip(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(16.))
-                .rounded_full()
+                .size(px(18.))
+                .rounded(px(style::RADIUS_BADGE))
                 .cursor_pointer()
-                .hover(|style| style.bg(palette.accent.opacity(0.12)))
+                .hover(|style| style.bg(palette.accent_hover))
                 .on_click(on_click)
-                .child(crate::ui::icon(icons::CLOSE, 9.0, palette.accent)),
+                .child(crate::ui::icon(icons::CLOSE, 9.0, palette.on_accent)),
         )
 }
 
@@ -1281,7 +1327,7 @@ fn book_card(
                 .text_color(palette.text)
                 .line_clamp(2)
                 .overflow_hidden()
-                .hover(|style| style.text_color(palette.accent))
+                .hover(|style| style.text_color(palette.accent_text))
                 .on_click({
                     let entity = weak.clone();
                     move |_, window, cx| {
@@ -1298,10 +1344,10 @@ fn book_card(
                 .items_center()
                 .justify_center()
                 .size(px(22.))
-                .rounded_full()
+                .rounded(px(style::RADIUS_SMALL))
                 .cursor_pointer()
                 .text_color(palette.muted)
-                .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                .hover(|style| style.bg(palette.accent_soft).text_color(palette.text))
                 .on_click({
                     let entity = weak.clone();
                     move |_, _, cx| {
@@ -1323,11 +1369,14 @@ fn book_card(
                 .top(px(cover_height + 4.))
                 .left(px(0.))
                 .w(px(width))
-                .rounded_xl()
+                .rounded(px(10.))
                 .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_md()
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
+                .shadow(style::hard_shadow(
+                    palette.border_strong,
+                    style::SHADOW_FLOAT,
+                ))
                 .cursor_pointer()
                 .on_click({
                     let entity = weak.clone();
@@ -1357,10 +1406,12 @@ fn book_card(
                                 .items_center()
                                 .justify_center()
                                 .size(px(22.))
-                                .rounded_full()
+                                .rounded(px(style::RADIUS_SMALL))
                                 .cursor_pointer()
                                 .text_color(palette.muted)
-                                .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                                .hover(|style| {
+                                    style.bg(palette.accent_soft).text_color(palette.text)
+                                })
                                 .on_click({
                                     let entity = weak.clone();
                                     move |_, _, cx| {
@@ -1384,7 +1435,7 @@ fn book_card(
     } else if finished {
         palette.success
     } else if reading {
-        palette.accent
+        palette.accent_text
     } else {
         palette.muted
     };
@@ -1417,9 +1468,8 @@ fn book_card(
             div()
                 .id(("book-cover", id))
                 .cursor_pointer()
-                .rounded_xl()
+                .rounded(px(10.))
                 .overflow_hidden()
-                .hover(|style| style.opacity(0.94))
                 .on_click({
                     let entity = weak.clone();
                     move |_, window, cx| {
@@ -1444,6 +1494,7 @@ fn book_card(
                 .items_center()
                 .gap(px(5.))
                 .h(px(16.))
+                .font_family(MONO)
                 .text_size(px(10.))
                 .text_color(status_color)
                 .child(if finished {
@@ -1471,6 +1522,7 @@ fn book_card(
         .child(
             div()
                 .h(px(13.))
+                .font_family(MONO)
                 .text_size(px(9.5))
                 .line_height(px(13.))
                 .text_color(palette.muted.opacity(0.8))
@@ -1510,16 +1562,12 @@ fn folder_card(
         .w(px(width))
         .h(px(FOLDER_CARD_HEIGHT))
         .px(px(14.))
-        .rounded_xl()
+        .rounded(px(10.))
         .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(palette.hover)
-                .border_color(palette.accent.opacity(0.45))
-        })
+        .hover(|style| style.bg(palette.accent_soft))
         .on_click({
             let entity = weak.clone();
             move |_, _, cx| {
@@ -1529,13 +1577,19 @@ fn folder_card(
         .child(
             div()
                 .flex_none()
-                .size(px(40.))
-                .rounded_lg()
+                .size(px(36.))
+                .rounded(px(8.))
+                .border(px(style::STROKE))
+                .border_color(palette.border_strong)
                 .bg(palette.accent_soft)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::ui::icon(icons::FOLDER_OPEN, 20.0, palette.accent)),
+                .child(crate::ui::icon(
+                    icons::FOLDER_OPEN,
+                    19.0,
+                    palette.accent_text,
+                )),
         )
         .child(
             div()
@@ -1554,6 +1608,7 @@ fn folder_card(
                 )
                 .child(
                     div()
+                        .font_family(MONO)
                         .text_size(px(10.5))
                         .text_color(palette.muted)
                         .truncate()
@@ -1590,16 +1645,12 @@ fn folder_row(
         .gap(px(14.))
         .px(px(12.))
         .py(px(9.))
-        .rounded_2xl()
+        .rounded(px(10.))
         .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(palette.hover)
-                .border_color(palette.accent.opacity(0.35))
-        })
+        .hover(|style| style.bg(palette.accent_soft))
         .on_click({
             let entity = weak.clone();
             move |_, _, cx| {
@@ -1611,12 +1662,18 @@ fn folder_row(
                 .flex_none()
                 .w(px(46.))
                 .h(px(68.))
-                .rounded_lg()
+                .rounded(px(8.))
+                .border(px(style::STROKE))
+                .border_color(palette.border_strong)
                 .bg(palette.accent_soft)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::ui::icon(icons::FOLDER_OPEN, 22.0, palette.accent)),
+                .child(crate::ui::icon(
+                    icons::FOLDER_OPEN,
+                    21.0,
+                    palette.accent_text,
+                )),
         )
         .child(
             div()
@@ -1635,7 +1692,8 @@ fn folder_row(
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .font_family(MONO)
+                        .text_size(px(10.5))
                         .text_color(palette.text_soft)
                         .truncate()
                         .child(summary),
@@ -1726,16 +1784,12 @@ fn book_row(
         .gap(px(14.))
         .px(px(12.))
         .py(px(9.))
-        .rounded_2xl()
+        .rounded(px(10.))
         .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(palette.hover)
-                .border_color(palette.accent.opacity(0.35))
-        })
+        .hover(|style| style.bg(palette.accent_soft))
         .on_click({
             let entity = weak.clone();
             move |_, window, cx| {
@@ -1760,7 +1814,8 @@ fn book_row(
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .font_family(MONO)
+                        .text_size(px(10.5))
                         .text_color(palette.text_soft)
                         .truncate()
                         .child(author),
@@ -1770,14 +1825,15 @@ fn book_row(
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(format_badge(format, true))
+                        .child(format_badge(format, true, palette))
                         .child(
                             div()
+                                .font_family(MONO)
                                 .text_size(px(10.5))
                                 .text_color(if finished {
                                     palette.success
                                 } else if reading {
-                                    palette.accent
+                                    palette.accent_text
                                 } else if missing {
                                     palette.danger
                                 } else {
@@ -1787,6 +1843,7 @@ fn book_row(
                         )
                         .child(
                             div()
+                                .font_family(MONO)
                                 .text_size(px(10.))
                                 .text_color(palette.muted.opacity(0.75))
                                 .child(human_size_for(book.size, lang)),
@@ -1803,13 +1860,15 @@ fn book_row(
                 .child(
                     div()
                         .w_full()
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(palette.border)
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .border(px(style::STROKE))
+                        .border_color(palette.border)
+                        .bg(palette.surface_soft)
                         .child(
                             div()
-                                .h(px(3.))
-                                .rounded_full()
+                                .h_full()
+                                .rounded(px(2.))
                                 .w(relative(book.progress.clamp(0.0, 1.0)))
                                 .bg(palette.accent),
                         ),
@@ -1829,9 +1888,9 @@ fn book_row(
                 .items_center()
                 .justify_center()
                 .size(px(30.))
-                .rounded_full()
+                .rounded(px(style::RADIUS_SMALL))
                 .cursor_pointer()
-                .hover(|style| style.bg(palette.surface_soft))
+                .hover(|style| style.bg(palette.accent_soft))
                 .on_click({
                     let entity = weak.clone();
                     move |_, _, cx| {
@@ -1842,7 +1901,7 @@ fn book_row(
                         });
                     }
                 })
-                .child(crate::ui::icon(icons::MORE, 16.0, palette.muted)),
+                .child(crate::ui::icon(icons::MORE, 16.0, palette.text_soft)),
         )
 }
 
@@ -1879,8 +1938,8 @@ fn render_no_results(
         .child(crate::ui::icon(icons::SEARCH, 38.0, palette.muted))
         .child(
             div()
-                .font_family(SERIF)
-                .font_weight(FontWeight::BOLD)
+                .font_family(ui_font())
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(21.))
                 .text_color(palette.text)
                 .child(message),
@@ -1946,16 +2005,12 @@ fn render_authors(
                         .w(px(296.))
                         .h(px(92.))
                         .p(px(13.))
-                        .rounded_lg()
+                        .rounded(px(10.))
                         .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
+                        .border(px(style::STROKE_STRONG))
+                        .border_color(palette.border_strong)
                         .cursor_pointer()
-                        .hover(|style| {
-                            style
-                                .border_color(palette.accent.opacity(0.5))
-                                .bg(palette.hover)
-                        })
+                        .hover(|style| style.bg(palette.accent_soft))
                         .on_click(move |_, _, cx| {
                             let _ = entity.update(cx, |this, cx| {
                                 this.nav = NavSection::All;
@@ -1985,12 +2040,14 @@ fn render_authors(
                                 )
                                 .child(
                                     div()
+                                        .font_family(MONO)
                                         .text_size(px(10.5))
-                                        .text_color(palette.accent)
+                                        .text_color(palette.accent_text)
                                         .child(plural_books(entry.count)),
                                 )
                                 .child(
                                     div()
+                                        .font_family(MONO)
                                         .text_size(px(9.5))
                                         .line_height(px(13.))
                                         .text_color(palette.muted)
@@ -2061,73 +2118,79 @@ fn render_formats(app: &IrisApp, palette: &Palette, cx: &mut Context<IrisApp>) -
     for (format, count, size) in format_counts {
         let color: Hsla = rgb(format.color()).into();
         let format_for_click = format;
-        grid =
-            grid.child(
-                div()
-                    .id(format.badge())
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .w(px(240.))
-                    .h(px(122.))
-                    .p(px(16.))
-                    .rounded_lg()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(color.opacity(0.6)).bg(palette.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.nav = NavSection::All;
-                        this.folder_root = None;
-                        this.folder_current = None;
-                        this.format_filter = Some(format_for_click);
-                        this.author_filter = None;
-                        this.reset_library_scroll();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(34.))
-                                    .px(px(10.))
-                                    .rounded_md()
-                                    .bg(color)
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(white())
-                                    .child(format.badge()),
-                            )
-                            .child(crate::ui::icon(icons::CHEVRON_RIGHT, 16.0, palette.muted)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text)
-                                    .child(format.label(current())),
-                            )
-                            .child(div().text_size(px(10.5)).text_color(palette.muted).child(
-                                format!(
+        grid = grid.child(
+            div()
+                .id(format.badge())
+                .flex()
+                .flex_col()
+                .justify_between()
+                .w(px(240.))
+                .h(px(122.))
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(palette.surface)
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
+                .cursor_pointer()
+                .hover(|style| style.bg(palette.accent_soft))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.nav = NavSection::All;
+                    this.folder_root = None;
+                    this.folder_current = None;
+                    this.format_filter = Some(format_for_click);
+                    this.author_filter = None;
+                    this.reset_library_scroll();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(34.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .border(px(style::STROKE))
+                                .border_color(palette.border_strong)
+                                .bg(color)
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(white())
+                                .child(format.badge()),
+                        )
+                        .child(crate::ui::icon(icons::CHEVRON_RIGHT, 16.0, palette.muted)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .child(format.label(current())),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(10.5))
+                                .text_color(palette.muted)
+                                .child(format!(
                                     "{} · {}",
                                     plural_books(count),
                                     human_size_for(size, current())
-                                ),
-                            )),
-                    ),
-            );
+                                )),
+                        ),
+                ),
+        );
     }
     div().child(grid)
 }
@@ -2160,11 +2223,14 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
         .w(px(438.))
         .max_h(px(680.))
         .overflow_y_scroll()
-        .rounded_lg()
+        .rounded(px(style::RADIUS_CARD))
         .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .shadow_lg()
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
+        .shadow(style::hard_shadow(
+            palette.border_strong,
+            style::SHADOW_FLOAT,
+        ))
         .on_click(|_, _, cx| cx.stop_propagation());
 
     panel = panel.child(
@@ -2180,14 +2246,14 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
                     .flex()
                     .flex_col()
                     .gap(px(5.))
-                    .child(format_badge(format, false))
+                    .child(format_badge(format, false, &palette))
                     .child(
                         div()
                             .mt(px(2.))
-                            .font_family(SERIF)
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(20.))
-                            .line_height(px(25.))
+                            .font_family(ui_font())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(19.))
+                            .line_height(px(24.))
                             .text_color(palette.text)
                             .line_clamp(3)
                             .overflow_hidden()
@@ -2218,6 +2284,7 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
                     )
                     .child(
                         div()
+                            .font_family(MONO)
                             .text_size(px(10.))
                             .text_color(palette.muted)
                             .line_clamp(1)
@@ -2233,7 +2300,9 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
                 .mb(px(10.))
                 .px(px(12.))
                 .py(px(9.))
-                .rounded_md()
+                .rounded(px(8.))
+                .border(px(style::STROKE))
+                .border_color(palette.danger)
                 .bg(palette.danger.opacity(0.1))
                 .text_size(px(11.5))
                 .text_color(palette.danger)
@@ -2348,6 +2417,7 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
                 .px(px(20.))
                 .pb(px(16.))
                 .pt(px(4.))
+                .font_family(MONO)
                 .text_size(px(9.5))
                 .line_height(px(13.))
                 .text_color(palette.muted)
@@ -2386,13 +2456,13 @@ fn menu_action(
         .flex()
         .items_center()
         .gap(px(10.))
-        .h(px(42.))
-        .px(px(12.))
-        .rounded_full()
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
         .cursor_pointer()
-        .hover(|style| style.bg(palette.hover))
+        .hover(|style| style.bg(palette.accent_soft))
         .on_click(on_click)
-        .child(crate::ui::icon(icon_data, 17.0, tint))
+        .child(crate::ui::icon(icon_data, 16.0, tint))
         .child(
             div()
                 .text_size(px(12.8))

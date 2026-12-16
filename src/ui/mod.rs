@@ -1,13 +1,14 @@
 //! Shared GPUI widgets, icons, generated covers, badges, buttons, avatars,
 //! Material Design helpers and bounded LRU image cache for decoded covers and inline images.
 
+pub mod backdrop;
 pub mod icons;
 pub mod library;
-pub mod md3;
 pub mod metrics;
 pub mod reader;
 pub mod scrollbar;
 pub mod settings;
+pub mod style;
 pub mod text;
 
 use std::hash::Hash;
@@ -198,19 +199,50 @@ pub fn icon_button(
     data: &'static [u8],
     size: f32,
     tint: Hsla,
-    hover: Hsla,
+    palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let surface = palette.surface;
+    let border = palette.border_strong;
+    let hover = palette.accent_soft;
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .size(px(size + md3::ICON_BUTTON_SIZE - 20.0))
-        .rounded_full()
+        .size(px(style::ICON_BUTTON_SIZE))
+        .rounded(px(style::RADIUS_CONTROL))
+        .border(px(style::STROKE_STRONG))
+        .border_color(border)
+        .bg(surface)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .active(|style| style.opacity(0.75))
+        .active(|style| style.opacity(0.8))
+        .on_click(on_click)
+        .child(icon(data, size, tint))
+}
+
+pub fn quiet_icon_button(
+    id: impl Into<ElementId>,
+    data: &'static [u8],
+    size: f32,
+    tint: Hsla,
+    palette: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover = palette.accent_soft;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(style::QUIET_ICON_SIZE))
+        .rounded(px(style::RADIUS_SMALL))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(|style| style.opacity(0.8))
         .on_click(on_click)
         .child(icon(data, size, tint))
 }
@@ -229,35 +261,49 @@ pub fn action_button(
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let (bg, fg, hover) = match kind {
-        ButtonKind::Primary => (palette.accent, palette.on_accent, palette.accent_hover),
-        ButtonKind::Secondary => (palette.accent_soft, palette.accent, palette.hover),
+    let (bg, fg, hover, shadow) = match kind {
+        ButtonKind::Primary => (
+            palette.accent,
+            palette.on_accent,
+            palette.accent_hover,
+            Some(style::hard_shadow(
+                palette.border_strong,
+                style::SHADOW_BUTTON,
+            )),
+        ),
+        ButtonKind::Secondary => (palette.surface, palette.text, palette.accent_soft, None),
     };
     let mut button = div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .gap(px(8.))
-        .h(px(md3::BUTTON_HEIGHT))
-        .px(px(18.))
-        .rounded_full()
+        .gap(px(6.))
+        .h(px(style::CONTROL_HEIGHT))
+        .px(px(14.))
+        .rounded(px(style::RADIUS_CONTROL))
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
         .bg(bg)
-        .text_size(px(13.5))
+        .text_size(px(13.))
         .font_family(ui_font())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .hover(move |style| style.bg(hover))
         .active(|style| style.opacity(0.8))
         .on_click(on_click);
+    if let Some(shadow) = shadow {
+        button = button.shadow(shadow);
+    }
     if let Some(data) = icon_data {
-        button = button.child(icon(data, 17.0, fg));
+        button = button.child(icon(data, 16.0, fg));
     }
     button.child(label.into().to_string())
 }
 
-pub fn format_badge(format: Format, small: bool) -> Div {
+pub fn format_badge(format: Format, small: bool, palette: &Palette) -> Div {
     let color: Hsla = rgb(format.color()).into();
     div()
         .self_start()
@@ -267,8 +313,11 @@ pub fn format_badge(format: Format, small: bool) -> Div {
         .justify_center()
         .h(px(if small { 18. } else { 21. }))
         .px(px(if small { 6. } else { 8. }))
-        .rounded_full()
+        .rounded(px(style::RADIUS_BADGE))
+        .border(px(style::STROKE))
+        .border_color(palette.border_strong)
         .bg(color)
+        .font_family(MONO)
         .text_size(px(if small { 8.5 } else { 9.5 }))
         .font_weight(FontWeight::BOLD)
         .text_color(white())
@@ -281,22 +330,32 @@ pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Di
         .w(px(width))
         .h(px(height))
         .flex_none()
-        .rounded_xl()
+        .rounded(px(10.))
         .overflow_hidden()
-        .border_1()
-        .border_color(palette.border)
-        .shadow_sm();
+        .bg(palette.surface_soft);
 
     if let Some(path) = book.cover.as_ref() {
-        cover = cover.bg(palette.surface_soft).child(
+        cover = cover.child(
             img(path.clone())
                 .size_full()
-                .rounded_xl()
+                .rounded(px(10.))
                 .object_fit(ObjectFit::Cover),
         );
     } else {
         cover = cover.child(generated_cover(book, palette, width, height));
     }
+
+    // Paint the outline over the cover instead of as a layout border: a layout
+    // border shrinks the image and subpixel rounding can expose a gap at
+    // fractional UI scales.
+    cover = cover.child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(10.))
+            .border(px(style::STROKE_STRONG))
+            .border_color(palette.border_strong),
+    );
 
     if width >= 100.0 {
         cover = cover.child(
@@ -304,7 +363,7 @@ pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Di
                 .absolute()
                 .top(px(7.))
                 .left(px(7.))
-                .child(format_badge(book.format, false)),
+                .child(format_badge(book.format, false, palette)),
         );
     }
 
@@ -332,13 +391,16 @@ pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Di
                 .bottom(px(7.))
                 .left(px(7.))
                 .right(px(7.))
-                .rounded_sm()
+                .rounded(px(style::RADIUS_BADGE))
+                .border(px(style::STROKE))
+                .border_color(palette.border_strong)
                 .bg(palette.danger)
                 .px(px(6.))
                 .py(px(3.))
+                .font_family(MONO)
                 .text_size(px(9.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(white())
+                .text_color(palette.bg)
                 .text_center()
                 .child(crate::i18n::tr("Файл не найден", "File missing")),
         );
@@ -360,7 +422,7 @@ pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Di
                         .h(px(3.))
                         .rounded_full()
                         .w(relative(book.progress.clamp(0.0, 1.0)))
-                        .bg(rgb(0x7FD3BE)),
+                        .bg(palette.accent),
                 ),
         );
     }
@@ -438,7 +500,7 @@ fn generated_cover(book: &Book, _palette: &Palette, width: f32, height: f32) -> 
         .flex()
         .flex_col()
         .size_full()
-        .rounded_xl()
+        .rounded(px(10.))
         .overflow_hidden()
         .bg(linear_gradient(
             138.0,
@@ -462,18 +524,18 @@ fn generated_cover(book: &Book, _palette: &Palette, width: f32, height: f32) -> 
 
 pub fn section_title(text: impl Into<SharedString>, palette: &Palette) -> Div {
     div()
-        .text_size(px(11.))
-        .font_family(ui_font())
+        .text_size(px(10.5))
+        .font_family(MONO)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.muted)
         .child(text.into().to_uppercase())
 }
 
 pub fn divider(palette: &Palette) -> Div {
-    div().h(px(1.)).w_full().bg(palette.border)
+    div().h(px(style::STROKE)).w_full().bg(palette.border)
 }
 
-pub fn avatar(name: &str, size: f32, _palette: &Palette) -> Div {
+pub fn avatar(name: &str, size: f32, palette: &Palette) -> Div {
     let base: Hsla = rgb(accent_for(name)).into();
     let initial = name
         .trim()
@@ -484,18 +546,18 @@ pub fn avatar(name: &str, size: f32, _palette: &Palette) -> Div {
     div()
         .flex_none()
         .size(px(size))
-        .rounded_full()
+        .rounded(px(style::RADIUS_SMALL))
         .flex()
         .items_center()
         .justify_center()
-        .bg(base.opacity(0.16))
-        .text_color(base)
+        .bg(base.opacity(0.18))
+        .text_color(palette.text)
         .text_size(px(size * 0.4))
         .font_weight(FontWeight::SEMIBOLD)
         .font_family(ui_font())
         .child(initial)
-        .border_1()
-        .border_color(base.opacity(0.25))
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
 }
 
 pub fn kv_chip(
@@ -509,13 +571,16 @@ pub fn kv_chip(
         .gap(px(5.))
         .px(px(8.))
         .py(px(3.))
-        .rounded_sm()
+        .rounded(px(style::RADIUS_SMALL))
+        .border(px(style::STROKE))
+        .border_color(palette.border)
         .bg(palette.surface_soft)
         .text_size(px(11.))
         .text_color(palette.text_soft)
         .child(label.into().to_string())
         .child(
             div()
+                .font_family(MONO)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text)
                 .child(value.into().to_string()),

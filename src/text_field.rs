@@ -96,8 +96,20 @@ impl TextField {
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.content = "".into();
-        self.selected_range = 0..0;
+        self.set_text("", window, cx);
+    }
+
+    /// Replaces the field value and moves the caret to its end.
+    pub fn set_text(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content: SharedString = text.into();
+        let end = content.len();
+        self.content = content;
+        self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
         self.last_layout = None;
@@ -691,7 +703,7 @@ impl Render for TextField {
         div()
             .w_full()
             .min_w(px(0.))
-            .h(px(22.))
+            .h(px(20.))
             .flex()
             .items_center()
             .overflow_hidden()
@@ -699,8 +711,8 @@ impl Render for TextField {
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .font_family(ui_font())
-            .text_size(px(15.))
-            .line_height(px(22.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(self.colors.text)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

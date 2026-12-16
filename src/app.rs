@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::text_field::{FieldColors, TextField};
 use crate::theme::{AccentColor, Palette, ThemeKind, ui_font};
-use crate::ui::{ButtonKind, action_button, icons};
+use crate::ui::{ButtonKind, action_button, icons, style};
 
 pub(crate) const MIN_READER_ZOOM: f32 = 0.5;
 pub(crate) const MAX_READER_ZOOM: f32 = 5.0;
@@ -1607,6 +1607,7 @@ pub struct IrisApp {
     pub(crate) folder_current: Option<PathBuf>,
     pub(crate) library_search: Entity<TextField>,
     pub(crate) reader_search: Entity<TextField>,
+    pub(crate) accent_hex: Entity<TextField>,
     last_library_query: String,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) library_scroll: ScrollHandle,
@@ -1684,6 +1685,7 @@ impl IrisApp {
         });
         let reader_search =
             cx.new(|cx| TextField::new(tr("Поиск по книге", "Search in book"), colors, cx));
+        let accent_hex = cx.new(|cx| TextField::new("#RRGGBB", colors, cx));
         let library_sub = cx.observe(&library_search, |this, _, cx| {
             let query = this.library_search.read(cx).text();
             if this.last_library_query != query {
@@ -1694,6 +1696,16 @@ impl IrisApp {
         });
         let reader_sub = cx.observe(&reader_search, |this, _, cx| {
             this.on_reader_query_changed(cx);
+            cx.notify();
+        });
+        let accent_sub = cx.observe(&accent_hex, |this, _, cx| {
+            let text = this.accent_hex.read(cx).text();
+            if let Some(accent) = AccentColor::parse(&text)
+                && accent != this.library.settings.accent
+            {
+                this.set_accent(accent, cx);
+                return;
+            }
             cx.notify();
         });
         let cover_image_cache = crate::ui::BoundedImageCache::new(160, 64 * 1024 * 1024, cx);
@@ -1709,6 +1721,7 @@ impl IrisApp {
             folder_current: None,
             library_search,
             reader_search,
+            accent_hex,
             last_library_query: String::new(),
             focus_handle: cx.focus_handle(),
             library_scroll: ScrollHandle::new(),
@@ -1747,7 +1760,7 @@ impl IrisApp {
             reader_image_cache,
             import: ImportState::default(),
             next_toast_id: 1,
-            _subscriptions: vec![library_sub, reader_sub],
+            _subscriptions: vec![library_sub, reader_sub, accent_sub],
         }
     }
 
@@ -1937,14 +1950,20 @@ impl IrisApp {
         cx.notify();
     }
 
-    /// Applies a new Material 3 primary accent.
-    pub(crate) fn set_accent(&mut self, accent: AccentColor, cx: &mut Context<Self>) {
-        self.library.settings.accent = accent;
+    fn refresh_field_colors(&mut self, cx: &mut Context<Self>) {
         let colors = field_colors(self.palette());
         self.library_search
             .update(cx, |field, cx| field.set_colors(colors, cx));
         self.reader_search
             .update(cx, |field, cx| field.set_colors(colors, cx));
+        self.accent_hex
+            .update(cx, |field, cx| field.set_colors(colors, cx));
+    }
+
+    /// Applies a new accent colour and refreshes palette-aware fields.
+    pub(crate) fn set_accent(&mut self, accent: AccentColor, cx: &mut Context<Self>) {
+        self.library.settings.accent = accent;
+        self.refresh_field_colors(cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -1954,6 +1973,9 @@ impl IrisApp {
         if self.is_presentation() {
             self.exit_presentation(window, cx);
         }
+        let accent = self.library.settings.accent;
+        self.accent_hex
+            .update(cx, |field, cx| field.set_text(accent.to_hex(), window, cx));
         self.settings_open = true;
         self.book_menu = None;
         self.hovered_book = None;
@@ -2061,11 +2083,7 @@ impl IrisApp {
 
     pub(crate) fn set_theme(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
         self.library.settings.theme = kind;
-        let colors = field_colors(self.palette());
-        self.library_search
-            .update(cx, |field, cx| field.set_colors(colors, cx));
-        self.reader_search
-            .update(cx, |field, cx| field.set_colors(colors, cx));
+        self.refresh_field_colors(cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -6833,7 +6851,7 @@ impl IrisApp {
             return div();
         }
         let (bg, fg) = if toast.error {
-            (palette.danger, gpui::white())
+            (palette.danger, palette.bg)
         } else {
             (palette.text, palette.bg)
         };
@@ -6850,12 +6868,17 @@ impl IrisApp {
                     .max_w(px(580.))
                     .px(px(18.))
                     .py(px(11.))
-                    .rounded_lg()
-                    .bg(bg.opacity(0.96))
+                    .rounded(px(10.))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
+                    .bg(bg)
                     .text_color(fg)
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .shadow_lg()
+                    .shadow(style::hard_shadow(
+                        palette.border_strong,
+                        style::SHADOW_FLOAT,
+                    ))
                     .child(toast.message.clone()),
             )
     }
@@ -6872,8 +6895,10 @@ impl IrisApp {
             .text_center()
             .child(
                 div()
-                    .size(px(104.))
-                    .rounded_full()
+                    .size(px(72.))
+                    .rounded(px(style::RADIUS_CARD))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
                     .bg(palette.accent_soft)
                     .flex()
                     .items_center()
@@ -6881,15 +6906,15 @@ impl IrisApp {
                     .mb(px(22.))
                     .child(crate::ui::icon(
                         icons::BOOK_OPEN,
-                        50.0,
-                        palette.accent,
+                        36.0,
+                        palette.accent_text,
                     )),
             )
             .child(
                 div()
-                    .text_size(px(25.))
-                    .font_family(crate::theme::SERIF)
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(px(24.))
+                    .font_family(ui_font())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text)
                     .child(tr("Библиотека пока пуста", "Your library is empty")),
             )
@@ -6930,7 +6955,8 @@ impl IrisApp {
             .child(
                 div()
                     .mt(px(14.))
-                    .text_size(px(11.5))
+                    .font_family(crate::theme::MONO)
+                    .text_size(px(10.5))
                     .text_color(palette.muted)
                     .child(tr(
                         "…или просто перетащите файлы в окно",
@@ -7218,7 +7244,7 @@ fn field_colors(palette: Palette) -> FieldColors {
     FieldColors {
         text: palette.text,
         placeholder: palette.muted,
-        cursor: palette.accent,
+        cursor: palette.accent_text,
         selection: palette.selection,
     }
 }

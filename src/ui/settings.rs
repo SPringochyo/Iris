@@ -1,18 +1,24 @@
 //! Global preferences dialog.
 //!
-//! Controls the interface language, UI scale, Material 3 accent colour and the
-//! neutral theme. Reader typography remains in the reading-settings drawer.
+//! Controls the interface language, UI scale, live hex accent and the neutral
+//! theme. Reader typography remains in the reading-settings drawer.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, Window, div, white};
+use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, Window, div, rgb};
 
 use crate::app::IrisApp;
 use crate::i18n::{Language, tr};
-use crate::theme::{AccentColor, Palette, SERIF, ThemeKind, ui_font};
+use crate::theme::{AccentColor, MONO, Palette, SERIF, ThemeKind, ui_font};
 use crate::ui::metrics::px;
-use crate::ui::{icons, section_title};
+use crate::ui::{icons, section_title, style};
 
 const DIALOG_WIDTH: f32 = 620.0;
+
+fn accent_hsla(accent: AccentColor) -> Hsla {
+    let [r, g, b] = accent.rgb();
+    let hex = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    rgb(hex).into()
+}
 
 /// Renders the modal preferences surface above the current screen.
 pub(crate) fn render_settings_modal(
@@ -24,12 +30,15 @@ pub(crate) fn render_settings_modal(
     let palette = app.palette();
     let lang = app.lang();
     let settings = app.library.settings.clone();
+    let hex_text = app.accent_hex.read(cx).text();
+    let accent_valid = AccentColor::parse(&hex_text).is_some();
     let interactive = app.settings_open;
     let fade = progress.clamp(0.0, 1.0);
     let frame_scale = 0.94 + 0.06 * progress.clamp(0.0, 1.04);
     let offset_y = 14.0 * (1.0 - progress.clamp(0.0, 1.04));
     let ui_scale = crate::ui::metrics::scale();
     let body_max_h = (window.viewport_size().height.as_f32() / ui_scale - 44.0).clamp(280.0, 820.0);
+    let dialog_shadow = style::hard_shadow(palette.border_strong, style::SHADOW_FLOAT);
 
     let body = div()
         .id("settings-dialog-scroll")
@@ -45,22 +54,28 @@ pub(crate) fn render_settings_modal(
                 .items_start()
                 .justify_between()
                 .gap(px(16.))
-                .p(px(24.))
+                .p(px(22.))
                 .pb(px(12.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(14.))
+                        .gap(px(12.))
                         .child(
                             div()
-                                .size(px(48.))
-                                .rounded_full()
-                                .bg(palette.accent_soft)
+                                .size(px(44.))
+                                .rounded(px(style::RADIUS_CONTROL))
+                                .border(px(style::STROKE_STRONG))
+                                .border_color(palette.border_strong)
+                                .bg(palette.accent)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(crate::ui::icon(icons::SETTINGS, 23.0, palette.accent)),
+                                .child(crate::ui::icon(
+                                    icons::SETTINGS,
+                                    21.0,
+                                    palette.on_accent,
+                                )),
                         )
                         .child(
                             div()
@@ -69,8 +84,8 @@ pub(crate) fn render_settings_modal(
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(22.))
-                                        .line_height(px(28.))
+                                        .text_size(px(21.))
+                                        .line_height(px(26.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(ui_font())
                                         .text_color(palette.text)
@@ -78,8 +93,9 @@ pub(crate) fn render_settings_modal(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .text_color(palette.text_soft)
+                                        .font_family(MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(palette.muted)
                                         .child(tr(
                                             "Интерфейс, язык и акцент приложения",
                                             "Interface, language and app accent",
@@ -91,8 +107,8 @@ pub(crate) fn render_settings_modal(
                     "settings-close",
                     icons::CLOSE,
                     16.0,
-                    palette.muted,
-                    palette.hover,
+                    palette.text_soft,
+                    &palette,
                     cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
                 )),
         )
@@ -100,9 +116,9 @@ pub(crate) fn render_settings_modal(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(22.))
-                .px(px(24.))
-                .pb(px(24.))
+                .gap(px(20.))
+                .px(px(22.))
+                .pb(px(22.))
                 .child(settings_section(
                     tr("Язык интерфейса", "Interface language"),
                     &palette,
@@ -150,70 +166,113 @@ pub(crate) fn render_settings_modal(
                     &palette,
                     div()
                         .flex()
-                        .flex_wrap()
+                        .flex_col()
                         .gap(px(10.))
-                        .children(AccentColor::ALL.into_iter().enumerate().map(
-                            |(index, accent)| {
-                                let active = settings.accent == accent;
-                                let swatch = accent.swatch();
-                                div()
-                                    .id(("accent", index))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .h(px(40.))
-                                    .px(px(10.))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if active {
-                                        palette.accent
-                                    } else {
-                                        palette.border
-                                    })
-                                    .bg(if active {
-                                        palette.accent_soft
-                                    } else {
-                                        palette.surface
-                                    })
-                                    .hover(move |style| {
-                                        style.border_color(palette.accent.opacity(0.55))
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_accent(accent, cx)
-                                    }))
-                                    .child(
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.muted)
+                                        .child("HEX"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(38.))
+                                        .w(px(180.))
+                                        .px(px(10.))
+                                        .rounded(px(style::RADIUS_CONTROL))
+                                        .border(px(style::STROKE_STRONG))
+                                        .border_color(if accent_valid {
+                                            palette.border_strong
+                                        } else {
+                                            palette.danger
+                                        })
+                                        .bg(palette.surface)
+                                        .child(app.accent_hex.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(36.))
+                                        .rounded(px(style::RADIUS_CONTROL))
+                                        .border(px(style::STROKE_STRONG))
+                                        .border_color(palette.border_strong)
+                                        .bg(palette.accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::ui::icon(
+                                            icons::CHECK,
+                                            16.0,
+                                            palette.on_accent,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .children(AccentColor::PRESETS.into_iter().enumerate().map(
+                                    |(index, preset)| {
+                                        let active = preset == settings.accent;
+                                        let fill = accent_hsla(preset);
                                         div()
-                                            .size(px(20.))
-                                            .rounded_full()
-                                            .bg(swatch)
+                                            .id(("accent-preset", index))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(if active {
-                                                crate::ui::icon(icons::CHECK, 11.0, white())
-                                                    .into_any_element()
-                                            } else {
-                                                div().into_any_element()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
+                                            .size(px(28.))
+                                            .rounded(px(style::RADIUS_SMALL))
+                                            .border(px(style::STROKE_STRONG))
+                                            .border_color(palette.border_strong)
+                                            .bg(fill)
+                                            .cursor_pointer()
+                                            .hover(move |style| style.opacity(0.86))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_accent(preset, cx);
+                                                this.accent_hex.update(cx, |field, cx| {
+                                                    field.set_text(preset.to_hex(), window, cx)
+                                                });
+                                            }))
+                                            .when(active, |button| {
+                                                button.child(crate::ui::icon(
+                                                    icons::CHECK,
+                                                    14.0,
+                                                    palette.on_accent,
+                                                ))
                                             })
-                                            .text_color(if active {
-                                                palette.accent
-                                            } else {
-                                                palette.text_soft
-                                            })
-                                            .child(accent.label(lang)),
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .font_family(MONO)
+                                .text_size(px(10.5))
+                                .text_color(if accent_valid {
+                                    palette.muted
+                                } else {
+                                    palette.danger
+                                })
+                                .child(if accent_valid {
+                                    tr("Применяется сразу", "Applies immediately")
+                                } else {
+                                    tr(
+                                        "Введите HEX-код из 6 цифр: #RRGGBB",
+                                        "Enter a 6-digit HEX code: #RRGGBB",
                                     )
-                            },
-                        )),
+                                }),
+                        ),
                 ))
                 .child(settings_section(
                     tr("Тема оформления", "Appearance theme"),
@@ -231,18 +290,12 @@ pub(crate) fn render_settings_modal(
                                 .gap(px(7.))
                                 .flex_1()
                                 .cursor_pointer()
-                                .rounded_2xl()
-                                .border_1()
-                                .border_color(if active {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                })
+                                .rounded(px(10.))
+                                .border(px(style::STROKE_STRONG))
+                                .border_color(palette.border_strong)
                                 .bg(preview.bg)
                                 .p(px(8.))
-                                .hover(move |style| {
-                                    style.border_color(palette.accent.opacity(0.55))
-                                })
+                                .hover(move |style| style.border_color(palette.border_strong))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_theme(kind, cx)
                                 }))
@@ -250,7 +303,9 @@ pub(crate) fn render_settings_modal(
                                     div()
                                         .h(px(52.))
                                         .w_full()
-                                        .rounded_xl()
+                                        .rounded(px(8.))
+                                        .border(px(style::STROKE))
+                                        .border_color(preview.border_strong)
                                         .bg(preview.reading_bg)
                                         .flex()
                                         .items_center()
@@ -267,10 +322,22 @@ pub(crate) fn render_settings_modal(
                                         .text_color(preview.text_soft)
                                         .child(kind.label(lang)),
                                 )
+                                .child(
+                                    div()
+                                        .h(px(4.))
+                                        .w_full()
+                                        .rounded(px(2.))
+                                        .bg(if active {
+                                            palette.accent
+                                        } else {
+                                            preview.bg
+                                        }),
+                                )
                         })),
                 ))
                 .child(
                     div()
+                        .font_family(MONO)
                         .text_size(px(10.5))
                         .line_height(px(15.))
                         .text_color(palette.muted)
@@ -283,7 +350,7 @@ pub(crate) fn render_settings_modal(
                     div()
                         .flex()
                         .justify_end()
-                        .pt(px(4.))
+                        .pt(px(2.))
                         .child(crate::ui::action_button(
                             "settings-done",
                             tr("Готово", "Done"),
@@ -304,11 +371,11 @@ pub(crate) fn render_settings_modal(
         .w(px(DIALOG_WIDTH * frame_scale))
         .mt(px(offset_y))
         .overflow_hidden()
-        .rounded_3xl()
+        .rounded(px(style::RADIUS_CARD))
         .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .shadow_lg()
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
+        .shadow(dialog_shadow)
         .opacity(fade)
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(body);
@@ -354,38 +421,39 @@ fn choice_chip(
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let hover = if active {
+        palette.accent_hover
+    } else {
+        palette.accent_soft
+    };
     div()
         .id(id)
-        .h(px(42.))
+        .h(px(style::CONTROL_HEIGHT))
         .px(px(14.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(style::RADIUS_CONTROL))
         .cursor_pointer()
-        .border_1()
-        .border_color(if active {
-            palette.accent
-        } else {
-            palette.border
-        })
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .bg(if active {
-            palette.accent_soft
+            palette.accent
         } else {
             palette.surface
         })
-        .text_size(px(12.))
+        .text_size(px(12.5))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::NORMAL
         })
         .text_color(if active {
-            palette.accent
+            palette.on_accent
         } else {
             palette.text_soft
         })
-        .hover(move |style| style.bg(palette.hover))
+        .hover(move |style| style.bg(hover))
         .on_click(on_click)
         .child(label.into())
 }

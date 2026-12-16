@@ -66,7 +66,7 @@ pub(crate) fn vertical_scrollbar(
             }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
-            let bar_w = if hovered || dragging { 8.0 } else { 5.5 };
+            let bar_w = if hovered || dragging { 7.0 } else { 6.0 };
             let bar_x = bounds.right().as_f32() - bar_w - 3.0;
             let track_bounds = Bounds::new(
                 point(gpui::px(bar_x), bounds.top()),
@@ -78,16 +78,16 @@ pub(crate) fn vertical_scrollbar(
             );
             let radius = Corners::all(gpui::px(bar_w * 0.5));
             let track_color = if hovered || dragging {
-                palette.border.opacity(0.55)
+                palette.border.opacity(0.15)
             } else {
-                palette.border.opacity(0.24)
+                palette.border.opacity(0.0)
             };
             let thumb_color = if dragging {
                 palette.accent
             } else if hovered {
-                palette.text_soft.opacity(0.65)
+                palette.border_strong.opacity(0.90)
             } else {
-                palette.muted.opacity(0.55)
+                palette.border_strong.opacity(0.72)
             };
             window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
             window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
@@ -327,9 +327,9 @@ pub(crate) fn horizontal_reader_scrollbar(
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
             let bar_h = if scrollable && (hovered || dragging) {
-                7.5
+                7.0
             } else {
-                5.0
+                6.0
             };
             let bar_y = bounds.top().as_f32() + (bounds.size.height.as_f32() - bar_h) * 0.5;
             let track_bounds = Bounds::new(
@@ -342,16 +342,22 @@ pub(crate) fn horizontal_reader_scrollbar(
             );
             let radius = Corners::all(gpui::px(bar_h * 0.5));
             let track_color = if scrollable && (hovered || dragging) {
-                palette.border.opacity(0.85)
+                palette.border.opacity(0.15)
             } else {
-                palette.border.opacity(0.55)
+                palette.border.opacity(0.0)
             };
             let thumb_color = if !scrollable {
-                palette.accent.opacity(0.45)
-            } else if dragging || hovered {
+                if dragging || hovered {
+                    palette.accent
+                } else {
+                    palette.accent.opacity(0.85)
+                }
+            } else if dragging {
                 palette.accent
+            } else if hovered {
+                palette.border_strong.opacity(0.90)
             } else {
-                palette.accent.opacity(0.78)
+                palette.border_strong.opacity(0.72)
             };
             window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
             window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));
@@ -562,7 +568,7 @@ pub(crate) fn horizontal_content_scrollbar(
             }
             let hovered = hitbox.as_ref().is_some_and(|hb| hb.is_hovered(window));
             let dragging = drag_offset.borrow().is_some();
-            let bar_h = if hovered || dragging { 8.0 } else { 5.5 };
+            let bar_h = if hovered || dragging { 7.0 } else { 6.0 };
             let bar_y = bounds.bottom().as_f32() - bar_h - 3.0;
             let track_bounds = Bounds::new(
                 point(bounds.left(), gpui::px(bar_y)),
@@ -574,16 +580,16 @@ pub(crate) fn horizontal_content_scrollbar(
             );
             let radius = Corners::all(gpui::px(bar_h * 0.5));
             let track_color = if hovered || dragging {
-                palette.border.opacity(0.6)
+                palette.border.opacity(0.15)
             } else {
-                palette.border.opacity(0.28)
+                palette.border.opacity(0.0)
             };
             let thumb_color = if dragging {
                 palette.accent
             } else if hovered {
-                palette.text_soft.opacity(0.72)
+                palette.border_strong.opacity(0.90)
             } else {
-                palette.muted.opacity(0.6)
+                palette.border_strong.opacity(0.72)
             };
             window.paint_quad(fill(track_bounds, track_color).corner_radii(radius));
             window.paint_quad(fill(thumb_bounds, thumb_color).corner_radii(radius));

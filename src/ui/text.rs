@@ -83,7 +83,7 @@ fn runs_for_spans(spans: &[Span], style: RichStyle<'_>) -> (String, Vec<TextRun>
     let mut runs = Vec::with_capacity(spans.len());
     for span in spans {
         let span_color = if span.link.is_some() {
-            style.palette.accent
+            style.palette.accent_text
         } else if span.syntax != SyntaxKind::Plain {
             syntax_color(span.syntax, style.palette)
         } else if span.code {

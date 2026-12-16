@@ -147,7 +147,9 @@ use crate::ui::text::{
     CodeBlockOptions, CodeSelection, RichStyle, code_block, image_block, rich_text,
     selectable_rich_text_with, table_block_with,
 };
-use crate::ui::{ButtonKind, action_button, format_badge, icon_button, icons};
+use crate::ui::{
+    ButtonKind, action_button, format_badge, icon_button, icons, quiet_icon_button, style,
+};
 
 const HEADER_HEIGHT: f32 = 62.0;
 const FOOTER_HEIGHT: f32 = 48.0;
@@ -362,14 +364,15 @@ fn render_loading(app: &mut IrisApp, palette: &Palette, cx: &mut Context<IrisApp
         .gap(px(10.))
         .h(px(HEADER_HEIGHT))
         .px(px(18.))
-        .border_b_1()
-        .border_color(palette.border)
+        .border_b(px(style::STROKE))
+        .border_color(palette.border_strong)
+        .bg(palette.surface)
         .child(icon_button(
             "loading-back",
             icons::ARROW_LEFT,
-            20.0,
+            18.0,
             palette.text_soft,
-            palette.hover,
+            palette,
             cx.listener(|this, _, window, cx| this.back_to_library(window, cx)),
         ))
         .child(
@@ -395,21 +398,22 @@ fn render_loading(app: &mut IrisApp, palette: &Palette, cx: &mut Context<IrisApp
                 .items_center()
                 .justify_center()
                 .gap(px(14.))
-                .child(format_badge(format, false))
+                .child(format_badge(format, false, palette))
                 .child(
                     div()
                         .max_w(px(520.))
                         .text_center()
-                        .font_family(SERIF)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(26.))
+                        .font_family(ui_font())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(24.))
                         .line_height(px(33.))
                         .text_color(palette.text)
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .font_family(MONO)
+                        .text_size(px(10.5))
                         .text_color(palette.text_soft)
                         .child(if author.trim().is_empty() {
                             tr("Подготавливаю документ…", "Preparing the document…").to_string()
@@ -428,13 +432,15 @@ fn render_loading(app: &mut IrisApp, palette: &Palette, cx: &mut Context<IrisApp
                     div()
                         .mt(px(8.))
                         .w(px(180.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(palette.border)
+                        .h(px(5.))
+                        .rounded(px(2.))
+                        .border(px(style::STROKE))
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface_soft)
                         .child(
                             div()
-                                .h(px(3.))
-                                .rounded_full()
+                                .h_full()
+                                .rounded(px(1.))
                                 .w(relative(0.45))
                                 .bg(palette.accent),
                         ),
@@ -510,15 +516,15 @@ fn render_header(
         .h(px(HEADER_HEIGHT))
         .flex_none()
         .px(px(18.))
-        .border_b_1()
-        .border_color(palette.border)
-        .bg(palette.reading_bg)
+        .border_b(px(style::STROKE))
+        .border_color(palette.border_strong)
+        .bg(palette.surface)
         .child(icon_button(
             "reader-back",
             icons::ARROW_LEFT,
-            19.0,
+            18.0,
             palette.text_soft,
-            palette.hover,
+            palette,
             cx.listener(|this, _, window, cx| this.back_to_library(window, cx)),
         ))
         .child(
@@ -538,6 +544,7 @@ fn render_header(
                 )
                 .child(
                     div()
+                        .font_family(MONO)
                         .text_size(px(10.5))
                         .text_color(palette.muted)
                         .truncate()
@@ -598,30 +605,26 @@ fn reader_action_icon(
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let (bg, fg, hover) = if active {
+        (palette.accent, palette.on_accent, palette.accent_hover)
+    } else {
+        (palette.surface, palette.text_soft, palette.accent_soft)
+    };
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .size(px(36.))
-        .rounded_full()
+        .size(px(style::ICON_BUTTON_SIZE))
+        .rounded(px(style::RADIUS_CONTROL))
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
-        .bg(if active {
-            palette.accent_soft
-        } else {
-            palette.reading_bg
-        })
-        .hover(move |style| style.bg(palette.hover))
+        .bg(bg)
+        .hover(move |style| style.bg(hover))
         .on_click(on_click)
-        .child(crate::ui::icon(
-            icon,
-            17.0,
-            if active {
-                palette.accent
-            } else {
-                palette.text_soft
-            },
-        ))
+        .child(crate::ui::icon(icon, 17.0, fg))
 }
 
 fn bookmark_exists_here(reader: &ReaderState, bookmarks: &[Bookmark]) -> bool {
@@ -865,7 +868,7 @@ fn render_doc_header(
         Content::Sheets(sheets) => plural_sheets(sheets.sheets.len()),
     };
     let badge = if (doc_scale - 1.0).abs() < 0.001 {
-        format_badge(format, false)
+        format_badge(format, false, palette)
     } else {
         let color: gpui::Hsla = rgb(format.color()).into();
         div()
@@ -1143,7 +1146,7 @@ fn render_block(
                         .text_color(if marker.is_empty() {
                             palette.reading_muted.opacity(0.0)
                         } else {
-                            palette.accent
+                            palette.accent_text
                         })
                         .child(marker.clone()),
                 )
@@ -2337,11 +2340,17 @@ fn render_sheets(
         .gap(px(4.))
         .px(px(16.))
         .py(px(8.))
-        .border_b_1()
-        .border_color(palette.border)
+        .bg(palette.surface)
+        .border_b(px(style::STROKE))
+        .border_color(palette.border_strong)
         .overflow_x_scroll();
     for (index, sheet) in sheets.sheets.iter().enumerate() {
         let active = index == reader.sheet_index;
+        let (bg, fg, hover) = if active {
+            (palette.accent, palette.on_accent, palette.accent_hover)
+        } else {
+            (palette.surface, palette.text_soft, palette.accent_soft)
+        };
         tabs = tabs.child(
             div()
                 .id(("sheet-tab", index))
@@ -2350,25 +2359,19 @@ fn render_sheets(
                 .px(px(11.))
                 .flex()
                 .items_center()
-                .rounded_md()
+                .rounded(px(8.))
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
                 .cursor_pointer()
-                .bg(if active {
-                    palette.accent_soft
-                } else {
-                    palette.reading_bg
-                })
+                .bg(bg)
                 .text_size(px(11.))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if active {
-                    palette.accent
-                } else {
-                    palette.text_soft
-                })
-                .hover(|style| style.bg(palette.hover))
+                .text_color(fg)
+                .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.jump_to_sheet(index, cx)))
                 .child(sheet.name.clone()),
         );
@@ -2686,7 +2689,7 @@ fn render_footer(
                     icons::CHEVRON_LEFT,
                     16.0,
                     palette.text_soft,
-                    palette.hover,
+                    palette,
                     cx.listener(|this, _, _, cx| {
                         let target = this
                             .reader
@@ -2718,7 +2721,7 @@ fn render_footer(
                     icons::CHEVRON_RIGHT,
                     16.0,
                     palette.text_soft,
-                    palette.hover,
+                    palette,
                     cx.listener(|this, _, _, cx| {
                         let target = this
                             .reader
@@ -2740,15 +2743,18 @@ fn render_footer(
                 .child(
                     div()
                         .id("reader-mode-toggle")
-                        .h(px(24.))
-                        .px(px(7.))
+                        .h(px(30.))
+                        .px(px(9.))
                         .flex()
                         .items_center()
-                        .rounded_full()
+                        .rounded(px(8.))
+                        .border(px(style::STROKE_STRONG))
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface)
                         .cursor_pointer()
-                        .text_size(px(10.))
+                        .text_size(px(11.))
                         .text_color(palette.text_soft)
-                        .hover(|style| style.bg(palette.hover))
+                        .hover(|style| style.bg(palette.accent_soft))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_continuous(window, cx);
                         }))
@@ -2763,7 +2769,7 @@ fn render_footer(
                     icons::MINUS,
                     15.0,
                     palette.text_soft,
-                    palette.hover,
+                    palette,
                     cx.listener(|this, _, window, cx| {
                         let next = this
                             .reader
@@ -2777,16 +2783,19 @@ fn render_footer(
                     div()
                         .id("zoom-reset")
                         .min_w(px(54.))
-                        .h(px(24.))
+                        .h(px(30.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_sm()
+                        .rounded(px(8.))
+                        .border(px(style::STROKE_STRONG))
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface)
                         .cursor_pointer()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .font_family(MONO)
                         .text_color(palette.text_soft)
-                        .hover(|style| style.bg(palette.hover))
+                        .hover(|style| style.bg(palette.accent_soft))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.set_reader_zoom(1.0, Some(window), cx);
                         }))
@@ -2801,7 +2810,7 @@ fn render_footer(
                     icons::PLUS,
                     15.0,
                     palette.text_soft,
-                    palette.hover,
+                    palette,
                     cx.listener(|this, _, window, cx| {
                         let next = this
                             .reader
@@ -2820,6 +2829,7 @@ fn render_footer(
                 .unwrap_or_default();
             left = left.child(
                 div()
+                    .font_family(MONO)
                     .text_size(px(10.5))
                     .text_color(palette.muted)
                     .child(format!("{} «{}»", tr("Лист", "Sheet"), name)),
@@ -2852,6 +2862,7 @@ fn render_footer(
             left = left.child(
                 div()
                     .max_w(px(220.))
+                    .font_family(MONO)
                     .text_size(px(10.5))
                     .text_color(palette.muted)
                     .truncate()
@@ -2864,7 +2875,7 @@ fn render_footer(
                         icons::MINUS,
                         15.0,
                         palette.text_soft,
-                        palette.hover,
+                        palette,
                         cx.listener(|this, _, window, cx| {
                             let next = this
                                 .reader
@@ -2878,16 +2889,19 @@ fn render_footer(
                         div()
                             .id("zoom-reset")
                             .min_w(px(48.))
-                            .h(px(24.))
+                            .h(px(30.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_sm()
+                            .rounded(px(8.))
+                            .border(px(style::STROKE_STRONG))
+                            .border_color(palette.border_strong)
+                            .bg(palette.surface)
                             .cursor_pointer()
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
                             .font_family(MONO)
                             .text_color(palette.text_soft)
-                            .hover(|style| style.bg(palette.hover))
+                            .hover(|style| style.bg(palette.accent_soft))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_reader_zoom(1.0, Some(window), cx);
                             }))
@@ -2898,7 +2912,7 @@ fn render_footer(
                         icons::PLUS,
                         15.0,
                         palette.text_soft,
-                        palette.hover,
+                        palette,
                         cx.listener(|this, _, window, cx| {
                             let next = this
                                 .reader
@@ -2908,7 +2922,13 @@ fn render_footer(
                             this.set_reader_zoom(next, Some(window), cx);
                         }),
                     ))
-                    .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(palette.border));
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(18.))
+                            .mx(px(2.))
+                            .bg(palette.border_strong),
+                    );
             } else if reader.doc.format == Format::Source {
                 right = right
                     .child(icon_button(
@@ -2916,7 +2936,7 @@ fn render_footer(
                         icons::MINUS,
                         15.0,
                         palette.text_soft,
-                        palette.hover,
+                        palette,
                         cx.listener(|this, _, _, cx| {
                             this.library.settings.decrease_code_font();
                             this.save();
@@ -2927,16 +2947,19 @@ fn render_footer(
                         div()
                             .id("code-font-reset")
                             .min_w(px(48.))
-                            .h(px(24.))
+                            .h(px(30.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_sm()
+                            .rounded(px(8.))
+                            .border(px(style::STROKE_STRONG))
+                            .border_color(palette.border_strong)
+                            .bg(palette.surface)
                             .cursor_pointer()
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
                             .font_family(MONO)
                             .text_color(palette.text_soft)
-                            .hover(|style| style.bg(palette.hover))
+                            .hover(|style| style.bg(palette.accent_soft))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.library.settings.reset_code_font();
                                 this.save();
@@ -2949,14 +2972,20 @@ fn render_footer(
                         icons::PLUS,
                         15.0,
                         palette.text_soft,
-                        palette.hover,
+                        palette,
                         cx.listener(|this, _, _, cx| {
                             this.library.settings.increase_code_font();
                             this.save();
                             cx.notify();
                         }),
                     ))
-                    .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(palette.border));
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(18.))
+                            .mx(px(2.))
+                            .bg(palette.border_strong),
+                    );
             }
             right = right.child(
                 div()
@@ -3007,9 +3036,9 @@ fn render_footer(
         .h(px(FOOTER_HEIGHT))
         .flex_none()
         .px(px(18.))
-        .border_t_1()
-        .border_color(palette.border)
-        .bg(palette.reading_bg)
+        .border_t(px(style::STROKE))
+        .border_color(palette.border_strong)
+        .bg(palette.surface)
         .child(left)
         .child(track)
         .child(right)
@@ -3057,20 +3086,16 @@ fn render_reader_settings(
                 .items_center()
                 .gap(px(10.))
                 .p(px(12.))
-                .rounded_xl()
+                .rounded(px(style::RADIUS_CONTROL))
                 .cursor_pointer()
-                .border_1()
-                .border_color(if active {
-                    palette.accent
-                } else {
-                    palette.border
-                })
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
                 .bg(if active {
                     palette.accent_soft
                 } else {
                     palette.surface
                 })
-                .hover(move |style| style.bg(palette.hover))
+                .hover(move |style| style.bg(palette.accent_soft))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_spread_mode(mode, cx);
                 }))
@@ -3089,7 +3114,7 @@ fn render_reader_settings(
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if active { palette.accent } else { palette.text })
+                                .text_color(palette.text)
                                 .child(mode.label(lang)),
                         )
                         .child(
@@ -3101,7 +3126,7 @@ fn render_reader_settings(
                         ),
                 )
                 .when(active, |row| {
-                    row.child(crate::ui::icon(icons::CHECK, 14.0, palette.accent))
+                    row.child(crate::ui::icon(icons::CHECK, 14.0, palette.accent_text))
                 })
         });
 
@@ -3116,6 +3141,7 @@ fn render_reader_settings(
         .gap(px(10.))
         .child(
             div()
+                .font_family(MONO)
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.muted)
@@ -3175,9 +3201,12 @@ fn render_panel(
         .flex()
         .flex_col()
         .bg(palette.surface)
-        .border_l_1()
-        .border_color(palette.border)
-        .shadow_lg()
+        .border_l(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
+        .shadow(style::hard_shadow(
+            palette.border_strong,
+            style::SHADOW_FLOAT,
+        ))
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(
@@ -3188,13 +3217,13 @@ fn render_panel(
                 .h(px(56.))
                 .flex_none()
                 .px(px(16.))
-                .border_b_1()
-                .border_color(palette.border)
+                .border_b(px(style::STROKE))
+                .border_color(palette.border_strong)
                 .child(
                     div()
-                        .font_family(SERIF)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(17.))
+                        .font_family(ui_font())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(16.))
                         .text_color(palette.text)
                         .child(title),
                 )
@@ -3202,8 +3231,8 @@ fn render_panel(
                     "panel-close",
                     icons::CLOSE,
                     15.0,
-                    palette.muted,
-                    palette.hover,
+                    palette.text_soft,
+                    palette,
                     cx.listener(|this, _, window, cx| this.close_panel(window, cx)),
                 )),
         )
@@ -3307,27 +3336,32 @@ fn render_contents(
             .h(px(34.))
             .flex_none()
             .px(px(14.))
-            .border_b_1()
-            .border_color(palette.border.opacity(0.65))
+            .border_b(px(style::STROKE))
+            .border_color(palette.border)
             .child(
                 div()
+                    .font_family(MONO)
                     .text_size(px(10.5))
-                    .font_family(ui_font())
                     .text_color(palette.muted)
                     .child(count_label),
             )
             .child(
                 div()
                     .id("toc-toggle-all")
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
                     .px(px(8.))
-                    .py(px(3.))
-                    .rounded_md()
+                    .rounded(px(8.))
+                    .border(px(style::STROKE_STRONG))
+                    .border_color(palette.border_strong)
+                    .bg(palette.surface)
                     .cursor_pointer()
                     .text_size(px(10.5))
-                    .font_family(ui_font())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent)
-                    .hover(|style| style.bg(palette.hover))
+                    .font_family(MONO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_soft)
+                    .hover(|style| style.bg(palette.accent_soft))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if all_collapsed {
                             this.expand_all_toc(cx);
@@ -3359,19 +3393,25 @@ fn render_contents(
             .id(("toc", index))
             .flex()
             .items_center()
-            .min_h(px(32.))
+            .min_h(px(34.))
             .px(px(6.))
             .py(px(5.))
-            .rounded_lg()
+            .rounded(px(8.))
+            .border_l(px(2.))
+            .border_color(if active {
+                palette.accent
+            } else {
+                palette.surface.opacity(0.0)
+            })
             .cursor_pointer()
             .bg(if active {
                 palette.accent_soft
             } else if active_branch {
                 palette.accent_soft.opacity(0.45)
             } else {
-                palette.surface
+                palette.surface.opacity(0.0)
             })
-            .hover(|style| style.bg(palette.hover))
+            .hover(|style| style.bg(palette.accent_soft))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.jump_from_toc(index, target, cx);
             }));
@@ -3398,9 +3438,9 @@ fn render_contents(
                     .justify_center()
                     .size(px(22.))
                     .mr(px(4.))
-                    .rounded_md()
+                    .rounded(px(style::RADIUS_SMALL))
                     .cursor_pointer()
-                    .hover(|style| style.bg(palette.border.opacity(0.5)))
+                    .hover(|style| style.bg(palette.accent_soft))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_toc_node(index, cx);
@@ -3413,9 +3453,9 @@ fn render_contents(
                         },
                         13.0,
                         if active || active_branch {
-                            palette.accent
+                            palette.accent_text
                         } else {
-                            palette.muted
+                            palette.text_soft
                         },
                     ))
                     .into_any_element()
@@ -3462,7 +3502,7 @@ fn render_contents(
                         base_weight
                     })
                     .text_color(if active || active_branch {
-                        palette.accent
+                        palette.text
                     } else {
                         base_color
                     })
@@ -3482,8 +3522,10 @@ fn render_contents(
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active || active_branch {
-                        palette.accent
+                    .text_color(if active {
+                        palette.accent_text
+                    } else if active_branch {
+                        palette.text_soft
                     } else {
                         palette.muted
                     })
@@ -3539,34 +3581,29 @@ fn search_toggle_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(24.))
-        .px(px(6.))
-        .rounded_md()
+        .size(px(style::ICON_BUTTON_SIZE))
+        .rounded(px(8.))
+        .border(px(style::STROKE_STRONG))
+        .border_color(palette.border_strong)
         .cursor_pointer()
         .font_family(MONO)
-        .text_size(px(10.5))
+        .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(if active {
-            palette.accent_soft
-        } else {
-            palette.bg
-        })
-        .border_1()
-        .border_color(if active {
-            palette.accent.opacity(0.45)
-        } else {
-            palette.border.opacity(0.0)
-        })
-        .text_color(if active {
             palette.accent
         } else {
-            palette.muted
+            palette.surface
+        })
+        .text_color(if active {
+            palette.on_accent
+        } else {
+            palette.text_soft
         })
         .hover(move |style| {
             if active {
-                style.bg(palette.accent_soft)
+                style.bg(palette.accent_hover)
             } else {
-                style.bg(palette.hover).text_color(palette.text)
+                style.bg(palette.accent_soft)
             }
         })
         .on_click(on_click)
@@ -3585,19 +3622,19 @@ fn render_search(
         .flex()
         .items_center()
         .gap(px(5.))
-        .h(px(40.))
-        .px(px(12.))
+        .h(px(38.))
+        .px(px(10.))
         .m(px(14.))
         .mb(px(8.))
-        .rounded_full()
-        .bg(palette.bg)
-        .border_1()
+        .rounded(px(style::RADIUS_CONTROL))
+        .bg(palette.surface)
+        .border(px(style::STROKE_STRONG))
         .border_color(if has_error {
-            palette.danger.opacity(0.65)
+            palette.danger
         } else {
-            palette.border
+            palette.border_strong
         })
-        .child(crate::ui::icon(icons::SEARCH, 16.0, palette.muted))
+        .child(crate::ui::icon(icons::SEARCH, 16.0, palette.accent_text))
         .child(
             div()
                 .flex_1()
@@ -3619,12 +3656,12 @@ fn render_search(
             cx.listener(|this, _, _, cx| this.toggle_search_regex(cx)),
         ))
         .children((!query.is_empty()).then(|| {
-            icon_button(
+            quiet_icon_button(
                 "reader-search-clear",
                 icons::CLOSE,
                 12.0,
-                palette.muted,
-                palette.hover,
+                palette.text_soft,
+                palette,
                 cx.listener(|this, _, window, cx| {
                     this.reader_search
                         .update(cx, |field, cx| field.clear(window, cx));
@@ -3632,7 +3669,6 @@ fn render_search(
                     cx.notify();
                 }),
             )
-            .size(px(23.))
         }));
 
     let status = if let Some(error) = &reader.search_error {
@@ -3640,10 +3676,10 @@ fn render_search(
             .mx(px(14.))
             .mt(px(4.))
             .p(px(12.))
-            .rounded_xl()
+            .rounded(px(8.))
             .bg(palette.danger.opacity(0.1))
-            .border_1()
-            .border_color(palette.danger.opacity(0.35))
+            .border(px(style::STROKE_STRONG))
+            .border_color(palette.danger)
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -3690,7 +3726,9 @@ fn render_search(
             .children(reader.search_regex.then(|| {
                 div()
                     .p(px(10.))
-                    .rounded_lg()
+                    .rounded(px(8.))
+                    .border(px(style::STROKE))
+                    .border_color(palette.border)
                     .bg(palette.surface_soft)
                     .font_family(MONO)
                     .text_size(px(10.))
@@ -3756,6 +3794,7 @@ fn render_search(
             div()
                 .px(px(9.))
                 .py(px(5.))
+                .font_family(MONO)
                 .text_size(px(9.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.muted)
@@ -3781,9 +3820,16 @@ fn render_search(
                     .gap(px(3.))
                     .px(px(9.))
                     .py(px(8.))
-                    .rounded_xl()
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .border(px(style::STROKE))
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .cursor_pointer()
-                    .hover(|style| style.bg(palette.hover))
+                    .hover(|style| {
+                        style
+                            .bg(palette.accent_soft)
+                            .border_color(palette.border_strong)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_panel(window, cx);
                         this.jump_to_hit(location, cx);
@@ -3792,7 +3838,7 @@ fn render_search(
                         div()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.accent)
+                            .text_color(palette.accent_text)
                             .truncate()
                             .child(hit.title.clone()),
                     )
@@ -3839,20 +3885,22 @@ fn render_bookmarks(
                 .items_center()
                 .gap(px(8.))
                 .p(px(8.))
-                .rounded_xl()
+                .rounded(px(style::RADIUS_CONTROL))
+                .border(px(style::STROKE_STRONG))
+                .border_color(palette.border_strong)
                 .cursor_pointer()
                 .bg(if active {
                     palette.accent_soft
                 } else {
                     palette.surface
                 })
-                .hover(|style| style.bg(palette.hover))
+                .hover(|style| style.bg(palette.accent_soft))
                 .on_click(cx.listener(move |this, _, _, cx| this.jump_to_bookmark(id, cx)))
                 .child(crate::ui::icon(
                     icons::BOOKMARK_FILLED,
                     14.0,
                     if active {
-                        palette.accent
+                        palette.accent_text
                     } else {
                         palette.muted
                     },
@@ -3868,7 +3916,7 @@ fn render_bookmarks(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if active { palette.accent } else { palette.text })
+                                .text_color(palette.text)
                                 .line_clamp(2)
                                 .overflow_hidden()
                                 .child(bookmark.label.clone()),
@@ -3888,22 +3936,17 @@ fn render_bookmarks(
                                 )),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("delete-bookmark", id))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(palette.danger.opacity(0.12)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_bookmark(id, cx);
-                        }))
-                        .child(crate::ui::icon(icons::TRASH, 13.0, palette.muted)),
-                ),
+                .child(quiet_icon_button(
+                    ("delete-bookmark", id),
+                    icons::TRASH,
+                    13.0,
+                    palette.text_soft,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_bookmark(id, cx);
+                    }),
+                )),
         );
     }
 

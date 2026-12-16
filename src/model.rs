@@ -497,7 +497,7 @@ impl Default for ReaderSettings {
             continuous: false,
             language: Language::Ru,
             ui_scale: default_ui_scale(),
-            accent: AccentColor::Teal,
+            accent: AccentColor::default(),
             code_font_size: default_code_font_size(),
         }
     }
@@ -953,10 +953,11 @@ mod tests {
 
     #[test]
     fn reader_settings_roundtrip_preserves_new_fields() {
+        let accent = AccentColor::parse("#783CB4").unwrap();
         let mut settings = ReaderSettings {
             language: Language::En,
             ui_scale: 1.25,
-            accent: AccentColor::Violet,
+            accent,
             code_font_size: 18.0,
             ..ReaderSettings::default()
         };
@@ -964,7 +965,7 @@ mod tests {
         let decoded: ReaderSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.language, Language::En);
         assert!((decoded.ui_scale - 1.25).abs() < f32::EPSILON);
-        assert_eq!(decoded.accent, AccentColor::Violet);
+        assert_eq!(decoded.accent, accent);
         assert!((decoded.code_font_size - 18.0).abs() < f32::EPSILON);
 
         settings.increase_code_font();
