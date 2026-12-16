@@ -346,37 +346,44 @@ pub fn format_badge(format: Format, small: bool, palette: &Palette) -> Div {
 }
 
 pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Div {
-    let mut cover = div()
-        .relative()
-        .w(px(width))
-        .h(px(height))
-        .flex_none()
-        .rounded(px(10.))
+    let radius = 10.0;
+    let stroke = style::STROKE_STRONG;
+    let inner_radius = radius - stroke;
+    // Solid opaque backing paints the frame; the clipped cover is inset by
+    // the stroke so it cannot bleed over or outside the rounded outline.
+    let mut inner = div()
+        .absolute()
+        .inset(px(stroke))
+        .rounded(px(inner_radius))
         .overflow_hidden()
         .bg(palette.surface_soft);
 
     if let Some(path) = book.cover.as_ref() {
-        cover = cover.child(
+        inner = inner.child(
             img(path.clone())
                 .size_full()
-                .rounded(px(10.))
+                .rounded(px(inner_radius))
                 .object_fit(ObjectFit::Cover),
         );
     } else {
-        cover = cover.child(generated_cover(book, palette, width, height));
+        inner = inner.child(generated_cover(book, palette, width, height, inner_radius));
     }
 
-    // Paint the outline over the cover instead of as a layout border: a layout
-    // border shrinks the image and subpixel rounding can expose a gap at
-    // fractional UI scales.
-    cover = cover.child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(10.))
-            .border(px(style::STROKE_STRONG))
-            .border_color(palette.border_strong),
-    );
+    let mut cover = div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .bg(palette.border_strong),
+        )
+        .child(inner);
 
     if width >= 100.0 {
         cover = cover.child(
@@ -451,7 +458,7 @@ pub fn book_cover(book: &Book, palette: &Palette, width: f32, height: f32) -> Di
     cover
 }
 
-fn generated_cover(book: &Book, _palette: &Palette, width: f32, height: f32) -> Div {
+fn generated_cover(book: &Book, _palette: &Palette, width: f32, height: f32, radius: f32) -> Div {
     let base: Hsla = rgb(accent_for(&book.title)).into();
     let mut dark = base;
     dark.l = (base.l * 0.55).clamp(0.10, 0.45);
@@ -521,7 +528,7 @@ fn generated_cover(book: &Book, _palette: &Palette, width: f32, height: f32) -> 
         .flex()
         .flex_col()
         .size_full()
-        .rounded(px(10.))
+        .rounded(px(radius))
         .overflow_hidden()
         .bg(linear_gradient(
             138.0,

@@ -435,7 +435,12 @@ impl Palette {
         let text_soft = mix(base.text_soft, accent_rgb, w.text_soft);
         let muted = mix(base.muted, accent_rgb, w.muted);
         let border = mix(base.border, accent_rgb, w.border);
-        let border_strong = mix(base.border_strong, accent_rgb, w.border_strong);
+        let border_strong = match kind {
+            ThemeKind::Dark => mix(accent_rgb, Rgb::BLACK, 0.25),
+            ThemeKind::Light | ThemeKind::Sepia => {
+                mix(base.border_strong, accent_rgb, w.border_strong)
+            }
+        };
 
         let accent_soft = mix(surface, accent_rgb, 0.14);
         let on_accent = on_color(accent_rgb);
@@ -523,6 +528,15 @@ mod tests {
 
     fn hsla(hex: u32) -> Hsla {
         rgb(hex).into()
+    }
+
+    fn hsla_rgb(color: Hsla) -> Rgb {
+        let rgba: gpui::Rgba = color.into();
+        Rgb([
+            (rgba.r * 255.0).round() as u8,
+            (rgba.g * 255.0).round() as u8,
+            (rgba.b * 255.0).round() as u8,
+        ])
     }
 
     #[test]
@@ -619,26 +633,43 @@ mod tests {
             for seed in seeds {
                 let accent = AccentColor::parse(seed).unwrap();
                 let palette = kind.palette(accent);
-                let palette_rgb = |color: Hsla| -> Rgb {
-                    let rgba: gpui::Rgba = color.into();
-                    Rgb([
-                        (rgba.r * 255.0).round() as u8,
-                        (rgba.g * 255.0).round() as u8,
-                        (rgba.b * 255.0).round() as u8,
-                    ])
-                };
                 let accent_rgb = Rgb(accent.rgb());
-                let on = palette_rgb(palette.on_accent);
-                let hover = palette_rgb(palette.accent_hover);
-                let text = palette_rgb(palette.accent_text);
-                let surface = palette_rgb(palette.surface);
-                let soft = palette_rgb(palette.accent_soft);
-                let reading = palette_rgb(palette.reading_bg);
+                let on = hsla_rgb(palette.on_accent);
+                let hover = hsla_rgb(palette.accent_hover);
+                let text = hsla_rgb(palette.accent_text);
+                let surface = hsla_rgb(palette.surface);
+                let soft = hsla_rgb(palette.accent_soft);
+                let reading = hsla_rgb(palette.reading_bg);
                 assert!(contrast(on, accent_rgb) >= 4.5, "{kind:?} {seed} on");
                 assert!(contrast(on, hover) >= 4.5, "{kind:?} {seed} on hover");
                 assert!(contrast(text, surface) >= 4.5, "{kind:?} {seed} surface");
                 assert!(contrast(text, soft) >= 4.5, "{kind:?} {seed} soft");
                 assert!(contrast(text, reading) >= 4.5, "{kind:?} {seed} reading");
+            }
+        }
+    }
+
+    #[test]
+    fn dark_border_is_opaque_and_darker_than_accent() {
+        let seeds = [
+            "#32BDA4", "#2968C7", "#783CB4", "#BD3264", "#D5691A", "#3CB448", "#000000", "#FFFFFF",
+            "#777777", "#FFFF00", "#0000FF", "#FF00FF",
+        ];
+        for seed in seeds {
+            let accent = AccentColor::parse(seed).unwrap();
+            let palette = ThemeKind::Dark.palette(accent);
+            assert!((palette.border_strong.a - 1.0).abs() < f32::EPSILON);
+            let accent_rgb = Rgb(accent.rgb());
+            if seed == "#000000" {
+                assert_eq!(hsla_rgb(palette.border_strong), Rgb::BLACK);
+                continue;
+            }
+            for border_color in [palette.border, palette.border_strong] {
+                let border = hsla_rgb(border_color);
+                assert!(
+                    luminance(border) < luminance(accent_rgb),
+                    "{seed} border is not darker than accent"
+                );
             }
         }
     }

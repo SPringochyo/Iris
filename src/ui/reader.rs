@@ -1627,25 +1627,15 @@ fn render_fixed_page_box(
     if continuous {
         page = page.rounded_sm();
     } else if !presentation {
-        page = page.rounded_sm().shadow_lg();
+        page = page
+            .rounded_sm()
+            .shadow(crate::ui::style::soft_shadow(palette.border_strong));
     }
     let page = page.child(page_content);
     if presentation {
         return add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
     }
     let page = add_page_selection_overlay(page, reader, page_index, display_w, display_h, palette);
-    let page = if continuous {
-        page.child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded_sm()
-                .border_1()
-                .border_color(palette.border),
-        )
-    } else {
-        page
-    };
     let page = add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
     let has_words = reader
         .page_words_cache
@@ -2062,9 +2052,7 @@ fn render_slide_card(
     if !reader.presentation {
         card = card
             .rounded_sm()
-            .border_1()
-            .border_color(palette.border)
-            .shadow_lg();
+            .shadow(crate::ui::style::soft_shadow(palette.border_strong));
     }
     card.p(px(padding))
         .flex()

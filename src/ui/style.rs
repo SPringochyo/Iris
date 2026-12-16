@@ -3,7 +3,7 @@
 //! Tokens are expressed in chrome pixels and scaled with [`crate::ui::metrics::px`]
 //! at call sites. Colour roles live in [`crate::theme::Palette`].
 
-use gpui::{Div, Hsla, Styled, div};
+use gpui::{BoxShadow, Div, Hsla, Styled, div, px as raw_px};
 
 use crate::ui::metrics::px;
 
@@ -45,5 +45,17 @@ pub fn shadow_plate(radius: f32, offset: f32, color: Hsla) -> [Div; 2] {
             .bottom(px(-offset))
             .rounded(px(radius))
             .bg(color),
+    ]
+}
+
+/// Soft page and slide shadow tinted with the theme outline colour.
+pub fn soft_shadow(color: Hsla) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(raw_px(0.), raw_px(10.), color.opacity(0.10))
+            .blur_radius(raw_px(15.))
+            .spread_radius(raw_px(-3.)),
+        BoxShadow::new(raw_px(0.), raw_px(4.), color.opacity(0.10))
+            .blur_radius(raw_px(6.))
+            .spread_radius(raw_px(-4.)),
     ]
 }
