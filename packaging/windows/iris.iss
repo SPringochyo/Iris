@@ -18,7 +18,7 @@ LicenseFile=..\..\LICENSE
 OutputDir=..\..\dist
 OutputBaseFilename=iris-windows-x86_64-setup
 SetupIconFile=..\..\packaging\iris.ico
-UninstallDisplayIcon={app}\iris.exe
+UninstallDisplayIcon={app}\iris.ico,0
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -56,7 +56,7 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Iris"; Filename: "{app}\iris.exe"; IconFilename: "{app}\iris.ico"
-Name: "{group}\{cm:UninstallProgram,Iris}"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallProgram,Iris}"; Filename: "{uninstallexe}"; IconFilename: "{app}\iris.ico"
 Name: "{autodesktop}\Iris"; Filename: "{app}\iris.exe"; IconFilename: "{app}\iris.ico"; Tasks: desktopicon
 
 [Registry]

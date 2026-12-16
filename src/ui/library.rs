@@ -797,14 +797,6 @@ fn render_header(
                     }),
                 ))
                 .child(icon_button(
-                    "header-open-folder",
-                    icons::FOLDER_OPEN,
-                    17.0,
-                    palette.muted,
-                    palette.hover,
-                    cx.listener(|this, _, _, cx| this.pick_folder(cx)),
-                ))
-                .child(icon_button(
                     "open-global-settings",
                     icons::SETTINGS,
                     17.0,

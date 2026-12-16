@@ -2670,6 +2670,7 @@ version = "0.1.2"
 dependencies = [
  "chardetng",
  "djvu-rs",
+ "embed-resource",
  "encoding_rs",
  "gpui",
  "gpui_platform",

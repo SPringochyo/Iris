@@ -1437,6 +1437,25 @@ pub struct IrisApp {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
+fn horizontal_wheel_delta(shift: bool, dx: f32, delta: f32) -> Option<f32> {
+    if shift || dx.abs() > delta.abs() || delta == 0.0 {
+        Some((if dx != 0.0 { dx } else { delta }).clamp(-160.0, 160.0))
+    } else {
+        None
+    }
+}
+
+fn scroll_handle_horizontally(handle: &ScrollHandle, h_delta: f32) -> bool {
+    let max_x = handle.max_offset().x;
+    if max_x <= px(0.5) || h_delta == 0.0 {
+        return false;
+    }
+    let offset = handle.offset();
+    let next_x = (offset.x + px(h_delta)).clamp(-max_x, px(0.0));
+    handle.set_offset(point(next_x, offset.y));
+    true
+}
+
 impl IrisApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let _ = ensure_dirs();
@@ -5804,9 +5823,7 @@ impl IrisApp {
             return false;
         };
         if matches!(reader.doc.content, crate::doc::Content::Flow(_)) {
-            let horizontal = event.modifiers.shift || dx.abs() > delta.abs() || delta == 0.0;
-            if horizontal {
-                let h_delta = (if dx != 0.0 { dx } else { delta }).clamp(-160.0, 160.0);
+            if let Some(h_delta) = horizontal_wheel_delta(event.modifiers.shift, dx, delta) {
                 if reader.doc.format == Format::Source {
                     let max_x = source_scroll_max_x(reader).unwrap_or(0.0);
                     let next_x = if max_x > 0.5 && h_delta != 0.0 {
@@ -5820,11 +5837,7 @@ impl IrisApp {
                     }
                     return true;
                 }
-                let max_x = reader.scroll.max_offset().x;
-                if max_x > px(0.5) && h_delta != 0.0 {
-                    let offset = reader.scroll.offset();
-                    let next_x = (offset.x + px(h_delta)).clamp(-max_x, px(0.));
-                    reader.scroll.set_offset(point(next_x, offset.y));
+                if scroll_handle_horizontally(&reader.scroll, h_delta) {
                     cx.notify();
                     return true;
                 }
@@ -5839,6 +5852,12 @@ impl IrisApp {
             return true;
         }
         if matches!(reader.doc.content, crate::doc::Content::Sheets(_)) {
+            if let Some(h_delta) = horizontal_wheel_delta(event.modifiers.shift, dx, delta)
+                && scroll_handle_horizontally(&reader.sheet_scroll, h_delta)
+            {
+                cx.notify();
+                return true;
+            }
             let dy = delta.clamp(-160.0, 160.0);
             let max = reader.sheet_scroll.max_offset().y;
             let offset = reader.sheet_scroll.offset().y;
@@ -5871,7 +5890,19 @@ impl IrisApp {
         if !matches!(reader.doc.content, crate::doc::Content::Fixed(_)) {
             return false;
         }
-        if self.library.settings.continuous && !reader.presentation {
+        let continuous = self.library.settings.continuous && !reader.presentation;
+        if let Some(h_delta) = horizontal_wheel_delta(event.modifiers.shift, dx, delta) {
+            let handle = if continuous {
+                &reader.scroll
+            } else {
+                &reader.page_scroll
+            };
+            if scroll_handle_horizontally(handle, h_delta) {
+                cx.notify();
+                return true;
+            }
+        }
+        if continuous {
             let sf = window.scale_factor().clamp(1.0, 4.0);
             let dy = (delta * 1.6).clamp(-260.0, 260.0);
             let max = reader.scroll.max_offset().y;
@@ -7569,5 +7600,15 @@ mod tests {
         settings.increase_code_font();
         let src_k2 = flow_layout_key(&settings, Format::Source, 1.0, viewport);
         assert_ne!(src_k1, src_k2);
+    }
+
+    #[test]
+    fn horizontal_wheel_delta_selects_horizontal_gesture_and_clamps() {
+        assert_eq!(horizontal_wheel_delta(true, 0.0, 40.0), Some(40.0));
+        assert_eq!(horizontal_wheel_delta(true, 12.0, 40.0), Some(12.0));
+        assert_eq!(horizontal_wheel_delta(false, 0.0, 40.0), None);
+        assert_eq!(horizontal_wheel_delta(false, 70.0, 20.0), Some(70.0));
+        assert_eq!(horizontal_wheel_delta(true, 0.0, 500.0), Some(160.0));
+        assert_eq!(horizontal_wheel_delta(true, 0.0, -500.0), Some(-160.0));
     }
 }
