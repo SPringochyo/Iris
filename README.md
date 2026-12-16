@@ -118,32 +118,45 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\uninstall-full.ps1
 | Keys | Action |
 | --- | --- |
 | `Ctrl+,` | open / close global settings |
-| `Ctrl+F` | focus library search / open search panel in the reader |
+| `Ctrl+F` | focus library search / open or close the search panel in the reader |
 | `Ctrl+Q` | quit application and save progress |
-| `Esc` | close settings → exit presentation mode → clear text selection → close book menu → close reader side panel → return to library → go up in "Folders" → reset filters |
+| `Esc` | close settings → cancel active RMB pan → exit presentation mode → clear text selection → close book menu → close reader side panel → return to library → go up in "Folders" → reset filters |
 
 ### Main Screen (Library)
 
 | Keys | Action |
 | --- | --- |
-| `Tab` | hide / show sidebar (only on the main screen without open modals) |
+| `Tab` | hide / show sidebar (only on the library screen without open settings or book menu) |
 | `Ctrl+O` | add books via the system file dialog |
-| `Backspace` | go up one level in "Folders" (when search input is not focused) |
+| `Backspace` | go up one level in "Folders" (when search input is not focused and no book menu is open) |
+
+| Mouse / Drag-and-Drop | Action |
+| --- | --- |
+| Left click on a cover, title, row, or folder | open the book or subfolder |
+| More button (three dots) on a book (also shown on hover) | open the book menu |
+| `✕` next to a folder in the sidebar | remove the folder from the library; its books are removed except books currently marked "Reading" (files on disk are not deleted) |
+| Drag files or folders into the window | scan and add supported files/folders to the library |
+| Mouse wheel / scrollbar | scroll the book grid or list |
 
 ### Reader
 
 | Keys / Mouse | Action |
 | --- | --- |
-| `F5` / `F11` | enter / exit presentation mode (PDF, DjVu, DOCX, PPTX, presentations) |
+| `F5` / `F11` | enter / exit presentation mode (fixed-layout documents: PDF, DjVu, converted DOCX/PPTX, including slide fallback; disabled for Flow text and XLSX) |
 | `Ctrl+B` | add a bookmark at the current position |
 | `Ctrl+C` | copy selected text / cell range (as TSV in XLSX) |
-| `Ctrl+A` | select entire page / document / spreadsheet |
-| `Mouse wheel` | smooth scrolling of text or continuous pages; page turning in "Pages" mode |
-| `Ctrl+Mouse wheel` | zoom document (not UI) |
-| `Shift+Mouse wheel` | horizontal panning on a zoomed page |
-| `←` / `→`, `PageUp` / `PageDown`, `Space`, `Shift+Space`, `Home`, `End` | page navigation in PDF/DjVu/DOCX/PPTX |
+| `Ctrl+A` | select entire page / flow document / spreadsheet sheet |
+| `Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0` | zoom document in / out / reset (in TXT/source changes reading font size; UI scale is unchanged) |
+| `Ctrl+Mouse wheel` | zoom document: up — zoom in, down — zoom out (in TXT/source changes reading font size; in Markdown, fixed documents and XLSX changes document zoom; UI scale is unchanged) |
+| `Mouse wheel` | fixed "Pages" mode: turn pages; "Лента" mode: scroll page stack; Flow: smooth scroll; XLSX: scroll rows and switch sheets at edges |
+| `Shift+Mouse wheel` | horizontal scrolling for wide Flow/source and horizontal panning of a zoomed page in page mode; in continuous mode wheel scrolls the page stack |
+| Right mouse button drag | pan/scroll without inertia: page mode pans only the page (no page turn); continuous mode scrolls the page stack and updates current page; Flow/source/Sheets scroll their content |
+| Left click on a link | open an external URL, jump to an internal anchor/page/sheet, or open a supported local file in Iris |
+| Left drag | select text on a page/Flow or a cell range in XLSX |
+| `←` / `→`, `PageUp` / `PageDown`, `Space`, `Shift+Space`, `Home`, `End` | fixed-layout page navigation (`Shift+Space` — previous page; `Home`/`End` — first/last page) |
 | `↓` / `Enter`, `↑` / `Backspace` | next / previous page in presentation mode |
-| `PageUp` / `PageDown`, `Space`, `Home`, `End` | scrolling in text documents (Markdown, TXT, code) |
+| `PageUp` / `PageDown`, `Space`, `Home`, `End` | scroll in Flow documents (Markdown, TXT, source) |
+| `←` / `→` | horizontal scroll of Flow/source (80 px step) |
 
 ### Text Inputs (Search)
 
@@ -152,6 +165,8 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\uninstall-full.ps1
 | `←` / `→`, `Shift+←` / `Shift+→`, `Home`, `End` | move cursor and select text |
 | `Backspace`, `Delete` | delete characters |
 | `Ctrl+A`, `Ctrl+C`, `Ctrl+V`, `Ctrl+X` | select all, copy, paste, cut |
+
+In the search panel, `Aa` toggles case sensitivity and `.*` toggles regular-expression mode; the clear button resets the query. While a search field is focused, `Ctrl+A` / `Ctrl+C` / `Ctrl+V` / `Ctrl+X` apply to the field instead of the document.
 
 ## Where Data Is Stored
 
