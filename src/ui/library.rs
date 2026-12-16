@@ -444,7 +444,10 @@ fn render_main(
         .h_full()
         .overflow_hidden();
 
-    main = main.child(crate::ui::backdrop::library_backdrop(palette));
+    main = main.child(crate::ui::backdrop::library_backdrop(
+        palette,
+        app.backdrop_seed,
+    ));
     main = main.child(render_header(
         app,
         stats,

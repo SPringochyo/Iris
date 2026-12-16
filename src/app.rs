@@ -1640,6 +1640,7 @@ pub struct IrisApp {
     pub(crate) page_workers: usize,
     pending_disk_cache_cleanups: Vec<(u64, Vec<PathBuf>)>,
     reader_exit_generation: u64,
+    pub(crate) backdrop_seed: u64,
     pub(crate) last_scale_factor: f32,
     pub(crate) last_viewport_size: gpui::Size<gpui::Pixels>,
     pub(crate) cover_image_cache: Entity<crate::ui::BoundedImageCache>,
@@ -1754,6 +1755,7 @@ impl IrisApp {
             page_workers: 0,
             pending_disk_cache_cleanups: Vec::new(),
             reader_exit_generation: 0,
+            backdrop_seed: crate::ui::backdrop::next_seed(),
             last_scale_factor: 1.0,
             last_viewport_size: gpui::size(gpui::px(1200.0), gpui::px(800.0)),
             cover_image_cache,
@@ -2677,7 +2679,7 @@ impl IrisApp {
         }
         self.loading_book = None;
         let Some(index) = self.book_index(id) else {
-            self.screen = Screen::Library;
+            self.enter_library();
             return;
         };
         match result {
@@ -2757,7 +2759,7 @@ impl IrisApp {
                 cx.notify();
             }
             Err(err) => {
-                self.screen = Screen::Library;
+                self.enter_library();
                 self.reader = None;
                 self.toast(err, true, cx);
                 cx.notify();
@@ -2765,10 +2767,15 @@ impl IrisApp {
         }
     }
 
+    fn enter_library(&mut self) {
+        self.screen = Screen::Library;
+        self.backdrop_seed = crate::ui::backdrop::next_seed();
+    }
+
     pub(crate) fn back_to_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_closed_document(window, cx);
         self.loading_book = None;
-        self.screen = Screen::Library;
+        self.enter_library();
         self.reader_exit_generation = self.reader_exit_generation.wrapping_add(1);
         let exit_gen = self.reader_exit_generation;
         self.flush_pending_disk_cache_cleanups(cx);
