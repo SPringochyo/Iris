@@ -3,7 +3,7 @@
 //! Tokens are expressed in chrome pixels and scaled with [`crate::ui::metrics::px`]
 //! at call sites. Colour roles live in [`crate::theme::Palette`].
 
-use gpui::{BoxShadow, Hsla};
+use gpui::{Div, Hsla, Styled, div};
 
 use crate::ui::metrics::px;
 
@@ -25,19 +25,25 @@ pub const CONTROL_HEIGHT: f32 = 36.0;
 pub const ICON_BUTTON_SIZE: f32 = 32.0;
 /// Quiet icon-button box.
 pub const QUIET_ICON_SIZE: f32 = 24.0;
-/// Hard shadow offset for primary buttons.
-pub const SHADOW_BUTTON: f32 = 2.0;
-/// Hard shadow offset for floating layers.
-pub const SHADOW_FLOAT: f32 = 4.0;
+/// Hard shadow offset for buttons and floating layers.
+pub const SHADOW_OFFSET: f32 = 2.0;
 
-/// One zero-blur offset shadow in chrome pixels.
+/// Solid backing blocks for a raised surface.
 ///
-/// The shadow is spread under the element by `overlap` so subpixel rounding at
-/// fractional UI scales cannot open a gap between the border and the shadow.
-pub fn hard_shadow(color: Hsla, offset: f32) -> Vec<BoxShadow> {
-    let overlap = 0.75;
-    vec![
-        BoxShadow::new(px(offset - overlap), px(offset - overlap), color)
-            .spread_radius(px(overlap)),
+/// The first block covers the whole element footprint, the second repeats it
+/// shifted by `offset` to the right and bottom. Together they paint the hard
+/// shadow without a box shadow, so subpixel seams at rounded corners always
+/// show shadow colour rather than the page background.
+pub fn shadow_plate(radius: f32, offset: f32, color: Hsla) -> [Div; 2] {
+    [
+        div().absolute().inset_0().rounded(px(radius)).bg(color),
+        div()
+            .absolute()
+            .top(px(offset))
+            .left(px(offset))
+            .right(px(-offset))
+            .bottom(px(-offset))
+            .rounded(px(radius))
+            .bg(color),
     ]
 }

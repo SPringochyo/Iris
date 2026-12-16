@@ -6865,21 +6865,25 @@ impl IrisApp {
             .px(px(24.))
             .child(
                 div()
+                    .relative()
                     .max_w(px(580.))
-                    .px(px(18.))
-                    .py(px(11.))
-                    .rounded(px(10.))
-                    .border(px(style::STROKE_STRONG))
-                    .border_color(palette.border_strong)
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .shadow(style::hard_shadow(
+                    .p(px(style::STROKE_STRONG))
+                    .children(style::shadow_plate(
+                        10.0,
+                        style::SHADOW_OFFSET,
                         palette.border_strong,
-                        style::SHADOW_FLOAT,
                     ))
-                    .child(toast.message.clone()),
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(11.))
+                            .rounded(px(10.0 - style::STROKE_STRONG))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .child(toast.message.clone()),
+                    ),
             )
     }
 

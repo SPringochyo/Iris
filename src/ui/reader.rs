@@ -3203,10 +3203,6 @@ fn render_panel(
         .bg(palette.surface)
         .border_l(px(style::STROKE_STRONG))
         .border_color(palette.border_strong)
-        .shadow(style::hard_shadow(
-            palette.border_strong,
-            style::SHADOW_FLOAT,
-        ))
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(

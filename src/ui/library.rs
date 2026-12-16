@@ -1369,14 +1369,6 @@ fn book_card(
                 .top(px(cover_height + 4.))
                 .left(px(0.))
                 .w(px(width))
-                .rounded(px(10.))
-                .bg(palette.surface)
-                .border(px(style::STROKE_STRONG))
-                .border_color(palette.border_strong)
-                .shadow(style::hard_shadow(
-                    palette.border_strong,
-                    style::SHADOW_FLOAT,
-                ))
                 .cursor_pointer()
                 .on_click({
                     let entity = weak.clone();
@@ -1384,6 +1376,18 @@ fn book_card(
                         let _ = entity.update(cx, |this, cx| this.open_book(id, window, cx));
                     }
                 })
+                .children(style::shadow_plate(
+                    10.0,
+                    style::SHADOW_OFFSET,
+                    palette.border_strong,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(style::STROKE_STRONG))
+                        .rounded(px(10.0 - style::STROKE_STRONG))
+                        .bg(palette.surface),
+                )
                 .child(
                     div()
                         .relative()
@@ -2220,17 +2224,11 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
         .id("book-menu-panel")
         .flex()
         .flex_col()
-        .w(px(438.))
-        .max_h(px(680.))
+        .w_full()
+        .max_h(px(680.0 - 2.0 * style::STROKE_STRONG))
         .overflow_y_scroll()
-        .rounded(px(style::RADIUS_CARD))
+        .rounded(px(style::RADIUS_CARD - style::STROKE_STRONG))
         .bg(palette.surface)
-        .border(px(style::STROKE_STRONG))
-        .border_color(palette.border_strong)
-        .shadow(style::hard_shadow(
-            palette.border_strong,
-            style::SHADOW_FLOAT,
-        ))
         .on_click(|_, _, cx| cx.stop_propagation());
 
     panel = panel.child(
@@ -2424,6 +2422,21 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
                 .child(path),
         );
 
+    let card = div()
+        .id("book-menu-card")
+        .relative()
+        .flex()
+        .flex_col()
+        .w(px(438.))
+        .p(px(style::STROKE_STRONG))
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .children(style::shadow_plate(
+            style::RADIUS_CARD,
+            style::SHADOW_OFFSET,
+            palette.border_strong,
+        ))
+        .child(panel);
+
     div()
         .id("book-menu-overlay")
         .absolute()
@@ -2435,7 +2448,7 @@ pub(crate) fn render_book_menu(app: &mut IrisApp, cx: &mut Context<IrisApp>) -> 
         .items_center()
         .justify_center()
         .bg(gpui::rgba(0x00000055))
-        .child(panel)
+        .child(card)
         .on_click(cx.listener(|this, _, _, cx| {
             this.book_menu = None;
             cx.notify();

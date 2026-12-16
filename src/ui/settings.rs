@@ -38,14 +38,13 @@ pub(crate) fn render_settings_modal(
     let offset_y = 14.0 * (1.0 - progress.clamp(0.0, 1.04));
     let ui_scale = crate::ui::metrics::scale();
     let body_max_h = (window.viewport_size().height.as_f32() / ui_scale - 44.0).clamp(280.0, 820.0);
-    let dialog_shadow = style::hard_shadow(palette.border_strong, style::SHADOW_FLOAT);
 
     let body = div()
         .id("settings-dialog-scroll")
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(DIALOG_WIDTH))
+        .w_full()
         .max_h(px(body_max_h))
         .overflow_y_scroll()
         .child(
@@ -370,15 +369,25 @@ pub(crate) fn render_settings_modal(
         .items_center()
         .w(px(DIALOG_WIDTH * frame_scale))
         .mt(px(offset_y))
-        .overflow_hidden()
-        .rounded(px(style::RADIUS_CARD))
-        .bg(palette.surface)
-        .border(px(style::STROKE_STRONG))
-        .border_color(palette.border_strong)
-        .shadow(dialog_shadow)
+        .p(px(style::STROKE_STRONG))
         .opacity(fade)
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(body);
+        .children(style::shadow_plate(
+            style::RADIUS_CARD,
+            style::SHADOW_OFFSET,
+            palette.border_strong,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(style::RADIUS_CARD - style::STROKE_STRONG))
+                .bg(palette.surface)
+                .child(body),
+        );
     if interactive {
         panel = panel.on_click(|_, _, cx| cx.stop_propagation());
     }

@@ -261,20 +261,16 @@ pub fn action_button(
     palette: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let (bg, fg, hover, shadow) = match kind {
-        ButtonKind::Primary => (
-            palette.accent,
-            palette.on_accent,
-            palette.accent_hover,
-            Some(style::hard_shadow(
-                palette.border_strong,
-                style::SHADOW_BUTTON,
-            )),
-        ),
-        ButtonKind::Secondary => (palette.surface, palette.text, palette.accent_soft, None),
+    let (bg, fg, hover) = match kind {
+        ButtonKind::Primary => (palette.accent, palette.on_accent, palette.accent_hover),
+        ButtonKind::Secondary => (palette.surface, palette.text, palette.accent_soft),
     };
+    let element_id: ElementId = id.into();
+    let group: SharedString = format!("action-button-{element_id}").into();
     let mut button = div()
-        .id(id)
+        .id(element_id)
+        .group(group.clone())
+        .relative()
         .flex()
         .flex_none()
         .items_center()
@@ -282,21 +278,46 @@ pub fn action_button(
         .gap(px(6.))
         .h(px(style::CONTROL_HEIGHT))
         .px(px(14.))
-        .rounded(px(style::RADIUS_CONTROL))
-        .border(px(style::STROKE_STRONG))
-        .border_color(palette.border_strong)
         .cursor_pointer()
-        .bg(bg)
         .text_size(px(13.))
         .font_family(ui_font())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
-        .hover(move |style| style.bg(hover))
         .active(|style| style.opacity(0.8))
         .on_click(on_click);
-    if let Some(shadow) = shadow {
-        button = button.shadow(shadow);
+    // Solid outline block painted edge to edge. It doubles as the shadow
+    // backing so no page background can show through subpixel seams at the
+    // rounded corners.
+    button = button.child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(style::RADIUS_CONTROL))
+            .bg(palette.border_strong),
+    );
+    if kind == ButtonKind::Primary {
+        button = button.child(
+            div()
+                .absolute()
+                .top(px(style::SHADOW_OFFSET))
+                .left(px(style::SHADOW_OFFSET))
+                .w_full()
+                .h_full()
+                .rounded(px(style::RADIUS_CONTROL))
+                .bg(palette.border_strong),
+        );
     }
+    // Face fill is inset by the stroke; the exposed backing paints the border.
+    // Rendering bg and border as separate rounded shapes made the fill fringe
+    // peek through at the corners and look like a gap before the shadow.
+    button = button.child(
+        div()
+            .absolute()
+            .inset(px(style::STROKE_STRONG))
+            .rounded(px(style::RADIUS_CONTROL - style::STROKE_STRONG))
+            .bg(bg)
+            .group_hover(group, move |style| style.bg(hover)),
+    );
     if let Some(data) = icon_data {
         button = button.child(icon(data, 16.0, fg));
     }
