@@ -33,6 +33,7 @@ if command -v strip >/dev/null 2>&1; then
 fi
 
 install -m 0755 "$ROOT_DIR/packaging/linux/uninstall-full.sh" "$PKG_ROOT/usr/share/iris/uninstall-full.sh"
+install -m 0755 "$ROOT_DIR/packaging/linux/update.sh" "$PKG_ROOT/usr/share/iris/update.sh"
 install -m 0644 "$ROOT_DIR/packaging/linux/iris.desktop" "$PKG_ROOT/usr/share/applications/iris.desktop"
 install -m 0644 "$ROOT_DIR/packaging/iris.svg" "$PKG_ROOT/usr/share/icons/hicolor/scalable/apps/iris.svg"
 install -m 0644 "$ROOT_DIR/packaging/iris.png" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/iris.png"

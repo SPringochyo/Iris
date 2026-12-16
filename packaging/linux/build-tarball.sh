@@ -25,6 +25,7 @@ fi
 install -m 0755 "$ROOT_DIR/packaging/linux/install.sh" "$STAGE/install.sh"
 install -m 0755 "$ROOT_DIR/packaging/linux/uninstall.sh" "$STAGE/uninstall.sh"
 install -m 0755 "$ROOT_DIR/packaging/linux/uninstall-full.sh" "$STAGE/uninstall-full.sh"
+install -m 0755 "$ROOT_DIR/packaging/linux/update.sh" "$STAGE/update.sh"
 install -m 0644 "$ROOT_DIR/packaging/linux/iris.desktop" "$STAGE/iris.desktop"
 install -m 0644 "$ROOT_DIR/packaging/iris.svg" "$STAGE/iris.svg"
 install -m 0644 "$ROOT_DIR/packaging/iris.png" "$STAGE/iris.png"

@@ -56,8 +56,13 @@ main() {
     "$PREFIX/bin/iris" \
     "$PREFIX/share/applications/iris.desktop" \
     "$PREFIX/share/icons/hicolor/scalable/apps/iris.svg" \
-    "$PREFIX/share/icons/hicolor/256x256/apps/iris.png"
-  $run_as rm -rf "$PREFIX/share/iris"
+    "$PREFIX/share/icons/hicolor/256x256/apps/iris.png" \
+    "$PREFIX/share/iris/uninstall.sh" \
+    "$PREFIX/share/iris/uninstall-full.sh" \
+    "$PREFIX/share/iris/update.sh"
+  # With --user, ~/.local/share/iris also stores library.json and cache/;
+  # remove the directory only when no user data is left inside.
+  $run_as rmdir "$PREFIX/share/iris" 2>/dev/null || true
 
   if command -v update-desktop-database >/dev/null 2>&1; then
     $run_as update-desktop-database -q "$PREFIX/share/applications" || true

@@ -50,6 +50,7 @@ Source: "..\..\dist\win-deps\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\win-deps\PDFIUM-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\packaging\iris.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\packaging\windows\uninstall-full.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\packaging\windows\update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\packaging\windows\install-libreoffice.ps1"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -182,8 +183,10 @@ begin
     RoamingDataDir := ExpandConstant('{userappdata}\Iris');
     if DirExists(LocalDataDir) or DirExists(RoamingDataDir) then
     begin
+      // Silent uninstall is used by in-place upgrades and helper scripts; keep
+      // user library/settings/cache unless a full wipe is requested explicitly.
       if UninstallSilent then
-        RemoveData := True
+        RemoveData := False
       else
         RemoveData := MsgBox(
           'Remove all Iris library data, settings, and cache folders (' + LocalDataDir + ')?',

@@ -78,6 +78,7 @@ $RUN_AS install -d "$BIN_DIR" "$APP_DIR" "$ICON_SVG_DIR" "$ICON_PNG_DIR" "$DATA_
 $RUN_AS install -m 0755 "$SCRIPT_DIR/iris" "$BIN_DIR/iris"
 $RUN_AS install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$DATA_DIR/uninstall.sh"
 $RUN_AS install -m 0755 "$SCRIPT_DIR/uninstall-full.sh" "$DATA_DIR/uninstall-full.sh"
+$RUN_AS install -m 0755 "$SCRIPT_DIR/update.sh" "$DATA_DIR/update.sh"
 $RUN_AS install -m 0644 "$SCRIPT_DIR/iris.svg" "$ICON_SVG_DIR/iris.svg"
 $RUN_AS install -m 0644 "$SCRIPT_DIR/iris.png" "$ICON_PNG_DIR/iris.png"
 

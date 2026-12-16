@@ -62,6 +62,65 @@ cargo run --release -- /path/to/books
 sudo pacman -S poppler libreoffice-fresh
 ```
 
+## Обновление
+
+Скрипт [`packaging/linux/update.sh`](packaging/linux/update.sh) обновляет Iris до последней версии из GitHub Releases, не удаляя пользовательские данные: библиотеку, настройки, прогресс чтения и кэши. Для установки из `.tar.gz` он удаляет только файлы приложения (`uninstall.sh`), затем устанавливает свежую версию (`install.sh`); для установки из `.deb` скачивает и устанавливает последний `.deb` через `apt`/`dpkg`.
+
+### Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SPringochyo/Iris/master/packaging/linux/update.sh | bash
+```
+
+Для установки в `~/.local` или в свой префикс передайте те же флаги, что и при установке:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SPringochyo/Iris/master/packaging/linux/update.sh | bash -s -- --user
+curl -fsSL https://raw.githubusercontent.com/SPringochyo/Iris/master/packaging/linux/update.sh | bash -s -- --prefix /opt/iris
+```
+
+В установленных новых версиях скрипт доступен локально:
+
+```bash
+/usr/local/share/iris/update.sh          # обычная установка
+~/.local/share/iris/update.sh            # установка с --user
+/usr/share/iris/update.sh                # установка из .deb
+```
+
+Для офлайн-обновления из скачанных файлов релиза:
+
+```bash
+./packaging/linux/update.sh --archive /path/to/iris-linux-x86_64.tar.gz --prefix /usr/local
+./packaging/linux/update.sh --deb /path/to/iris_*_amd64.deb
+```
+
+После обновления перезапустите открытое окно Iris, чтобы использовать новую версию.
+
+### Windows
+
+Рекомендуемое решение — обновление поверх существующей установки свежим установщиком Inno Setup: он заменяет `iris.exe`, `pdfium.dll`, ярлыки и записи реестра, сохраняя пользовательские данные в `%LOCALAPPDATA%\Iris` (библиотеку, настройки, прогресс и кэш). Принудительно удалять старую версию не нужно.
+
+1. Скачайте последний `iris-windows-x86_64-setup.exe` из GitHub Releases и запустите его.
+2. Либо используйте PowerShell-скрипт [`packaging/windows/update.ps1`](packaging/windows/update.ps1) — он скачивает последний установщик и запускает его в тихом режиме:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:ProgramFiles\Iris\update.ps1"
+```
+
+Для установки в профиль пользователя путь будет `%LOCALAPPDATA%\Programs\Iris\update.ps1`. Скрипт устанавливается вместе с новыми версиями; при обновлении со старой версии скачайте установщик или запустите скрипт из корня репозитория:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\windows\update.ps1
+```
+
+Либо из уже скачанного установщика:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\windows\update.ps1 -InstallerPath .\iris-windows-x86_64-setup.exe
+```
+
+Для системной установки в `Program Files` запустите PowerShell от имени администратора. Скрипт временно откладывает каталоги данных на время работы установщика и возвращает их после обновления, поэтому данные не пропадают даже при обновлении со старых версий. Полное удаление данных по-прежнему выполняется через [`uninstall-full.ps1`](packaging/windows/uninstall-full.ps1).
+
 ## Полное удаление
 
 ### Linux (вместе со всеми созданными папками, кэшем и пакетом `.deb`)
