@@ -140,6 +140,8 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\uninstall-full.ps1
 
 ### Reader
 
+The settings button at the top right of a fixed-layout document opens reading settings for that document: "Document pages" selects "Single page", "Even-odd" (even page on the left, odd on the right), or "Odd-even" (odd on the left, even on the right). The choice is saved per document and works in both "Pages" and "Scroll" modes; presentation mode always shows a single page.
+
 | Keys / Mouse | Action |
 | --- | --- |
 | `F5` / `F11` | enter / exit presentation mode (fixed-layout documents: PDF, DjVu, converted DOCX/PPTX, including slide fallback; disabled for Flow text and XLSX) |
@@ -149,11 +151,11 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\uninstall-full.ps1
 | `Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0` | zoom document in / out / reset (in TXT/source changes reading font size; UI scale is unchanged) |
 | `Ctrl+Mouse wheel` | zoom document: up — zoom in, down — zoom out (in TXT/source changes reading font size; in Markdown, fixed documents and XLSX changes document zoom; UI scale is unchanged) |
 | `Mouse wheel` | fixed "Pages" mode: turn pages; "Лента" mode: scroll page stack; Flow: smooth scroll; XLSX: scroll rows and switch sheets at edges |
-| `Shift+Mouse wheel` | horizontal scrolling for wide Flow/source and horizontal panning of a zoomed page in page mode; in continuous mode wheel scrolls the page stack |
+| `Shift+Mouse wheel` | horizontal scrolling for wide Flow/source, and horizontal panning of a zoomed page/spread in page mode and of a zoomed page/spread with horizontal overflow in continuous mode; without horizontal overflow continuous wheel scrolls the page stack |
 | Right mouse button drag | pan/scroll without inertia: page mode pans only the page (no page turn); continuous mode scrolls the page stack and updates current page; Flow/source/Sheets scroll their content |
 | Left click on a link | open an external URL, jump to an internal anchor/page/sheet, or open a supported local file in Iris |
 | Left drag | select text on a page/Flow or a cell range in XLSX |
-| `←` / `→`, `PageUp` / `PageDown`, `Space`, `Shift+Space`, `Home`, `End` | fixed-layout page navigation (`Shift+Space` — previous page; `Home`/`End` — first/last page) |
+| `←` / `→`, `PageUp` / `PageDown`, `Space`, `Shift+Space`, `Home`, `End` | fixed-layout page navigation (by spreads in two-page mode; `Shift+Space` — previous; `Home`/`End` — first/last) |
 | `↓` / `Enter`, `↑` / `Backspace` | next / previous page in presentation mode |
 | `PageUp` / `PageDown`, `Space`, `Home`, `End` | scroll in Flow documents (Markdown, TXT, source) |
 | `←` / `→` | horizontal scroll of Flow/source (80 px step) |

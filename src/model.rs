@@ -313,6 +313,8 @@ pub struct Book {
     pub missing: bool,
     #[serde(default)]
     pub meta_enriched: bool,
+    #[serde(default)]
+    pub spread: SpreadMode,
 }
 
 impl Book {
@@ -347,6 +349,7 @@ impl Book {
             bookmarks: Vec::new(),
             missing,
             meta_enriched: false,
+            spread: SpreadMode::Single,
         }
     }
 
@@ -423,6 +426,34 @@ impl FontChoice {
 
 pub const MIN_CODE_FONT_SIZE: f32 = 9.0;
 pub const MAX_CODE_FONT_SIZE: f32 = 36.0;
+
+/// Page presentation for fixed-layout documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpreadMode {
+    /// One page at a time.
+    #[default]
+    Single,
+    /// Two pages per spread, even page on the left and odd page on the right.
+    EvenOdd,
+    /// Two pages per spread, odd page on the left and even page on the right.
+    OddEven,
+}
+
+impl SpreadMode {
+    pub const ALL: [SpreadMode; 3] = [SpreadMode::Single, SpreadMode::EvenOdd, SpreadMode::OddEven];
+
+    pub fn two_page(self) -> bool {
+        !matches!(self, SpreadMode::Single)
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            SpreadMode::Single => lang.pick("Одна страница", "Single page"),
+            SpreadMode::EvenOdd => lang.pick("Чет-нечет", "Even-odd"),
+            SpreadMode::OddEven => lang.pick("Нечет-чет", "Odd-even"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReaderSettings {
@@ -943,6 +974,21 @@ mod tests {
         assert!((settings.code_font_size - 17.0).abs() < f32::EPSILON);
         settings.reset_code_font();
         assert!((settings.code_font_size - default_code_font_size()).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn book_spread_roundtrips_and_legacy_books_default_single() {
+        let mut book = Book::new(Path::new("/tmp/iris-spread-test.pdf"));
+        assert_eq!(book.spread, SpreadMode::Single);
+        book.spread = SpreadMode::OddEven;
+        let encoded = serde_json::to_string(&book).unwrap();
+        let decoded: Book = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.spread, SpreadMode::OddEven);
+
+        let mut legacy = serde_json::to_value(&book).unwrap();
+        legacy.as_object_mut().unwrap().remove("spread");
+        let decoded: Book = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.spread, SpreadMode::Single);
     }
 
     #[test]

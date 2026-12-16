@@ -9,8 +9,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, DispatchPhase, Div, Element, ElementId, FontWeight,
     GlobalElementId, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, Pixels, ScrollEvent, SharedString, Style, StyledImage, WeakEntity, Window, div, img,
-    point, px as raw_px, relative, rgb, white,
+    ObjectFit, Pixels, Point, ScrollEvent, SharedString, Style, StyledImage, WeakEntity, Window,
+    div, img, point, px as raw_px, relative, rgb, white,
 };
 
 use crate::ui::metrics::px as ui_px;
@@ -135,11 +135,12 @@ impl Element for ReaderWheelCapture {
 
 use crate::app::{
     IrisApp, MAX_READER_ZOOM, MAX_SLIDE_LINES, MIN_READER_ZOOM, ReaderPanel, ReaderState,
-    compute_progress, fixed_kind, fixed_page_count, flow_section_count,
+    SPREAD_GAP, compute_progress, fixed_kind, fixed_page_count, flow_section_count, spread_count,
+    spread_of_page, spread_pages, spread_step_page, spread_width,
 };
 use crate::doc::{Block, Content, FixedKind, FlowDoc, Section, Span};
 use crate::i18n::{current, tr};
-use crate::model::{Book, Bookmark, Format, ReaderSettings};
+use crate::model::{Book, Bookmark, Format, ReaderSettings, SpreadMode};
 use crate::search::SearchMatcher;
 use crate::theme::{MONO, Palette, SERIF, ui_font};
 use crate::ui::text::{
@@ -212,7 +213,12 @@ pub(crate) fn render_reader(
     let author = book.map(|book| book.author.as_str()).unwrap_or("");
     let format = book.map(|book| book.format).unwrap_or(Format::Txt);
     let bookmarks: &[Bookmark] = book.map(|book| book.bookmarks.as_slice()).unwrap_or(&[]);
-    let progress = compute_progress(reader).0;
+    let spread_mode = if reader.presentation {
+        SpreadMode::Single
+    } else {
+        reader.spread
+    };
+    let progress = compute_progress(reader, spread_mode).0;
     let panel = reader.panel;
     let blocked = panel != ReaderPanel::None || app.settings_open || app.book_menu.is_some();
 
@@ -242,9 +248,9 @@ pub(crate) fn render_reader(
                 cx,
             ),
             Content::Fixed(fixed) if settings.continuous && !presentation => {
-                render_fixed_continuous(reader, fixed, &palette, window, cx)
+                render_fixed_continuous(reader, fixed, &palette, window, spread_mode, cx)
             }
-            Content::Fixed(fixed) => render_fixed(reader, fixed, &palette, window, cx),
+            Content::Fixed(fixed) => render_fixed(reader, fixed, &palette, window, spread_mode, cx),
             Content::Sheets(sheets) => render_sheets(
                 reader,
                 sheets,
@@ -572,6 +578,17 @@ fn render_header(
             palette,
             cx.listener(|this, _, window, cx| this.open_panel(ReaderPanel::Contents, window, cx)),
         ))
+        .when(matches!(reader.doc.content, Content::Fixed(_)), |bar| {
+            bar.child(reader_action_icon(
+                "reader-settings",
+                icons::SETTINGS,
+                panel == ReaderPanel::Settings,
+                palette,
+                cx.listener(|this, _, window, cx| {
+                    this.open_panel(ReaderPanel::Settings, window, cx)
+                }),
+            ))
+        })
 }
 
 fn reader_action_icon(
@@ -1398,254 +1415,110 @@ fn wrap_selectable_page(
         .child(page_el)
 }
 
-fn pick_continuous_page(
+fn pick_page_at(
     pages: &[(usize, Bounds<Pixels>)],
-    y: Pixels,
+    position: Point<Pixels>,
 ) -> Option<(usize, Bounds<Pixels>)> {
     if let Some(hit) = pages
         .iter()
         .copied()
-        .find(|(_, bounds)| y >= bounds.top() && y <= bounds.bottom())
+        .find(|(_, bounds)| bounds.contains(&position))
     {
         return Some(hit);
     }
-    pages.iter().copied().min_by(|(_, a), (_, b)| {
-        let da = if y < a.top() {
-            (a.top() - y).as_f32()
+    let distance = |bounds: Bounds<Pixels>| {
+        let dx = if position.x < bounds.left() {
+            (bounds.left() - position.x).as_f32()
+        } else if position.x > bounds.right() {
+            (position.x - bounds.right()).as_f32()
         } else {
-            (y - a.bottom()).as_f32()
+            0.0
         };
-        let db = if y < b.top() {
-            (b.top() - y).as_f32()
+        let dy = if position.y < bounds.top() {
+            (bounds.top() - position.y).as_f32()
+        } else if position.y > bounds.bottom() {
+            (position.y - bounds.bottom()).as_f32()
         } else {
-            (y - b.bottom()).as_f32()
+            0.0
         };
-        da.total_cmp(&db)
-    })
+        dy.hypot(dx)
+    };
+    pages
+        .iter()
+        .copied()
+        .min_by(|(_, a), (_, b)| distance(*a).total_cmp(&distance(*b)))
 }
 
-fn render_fixed_continuous(
+fn continuous_spacer_before(row: usize, step: f32, gap: f32) -> f32 {
+    if row == 0 {
+        0.0
+    } else {
+        (row as f32 * step - gap).max(0.0)
+    }
+}
+
+fn continuous_spacer_after(rows: usize, window_end: usize, step: f32, gap: f32) -> f32 {
+    if window_end >= rows {
+        0.0
+    } else {
+        ((rows - window_end) as f32 * step - gap).max(0.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fixed_page_box(
     reader: &ReaderState,
     fixed: &crate::doc::FixedDoc,
     palette: &Palette,
     window: &Window,
+    page_index: usize,
+    display_w: f32,
+    display_h: f32,
+    continuous: bool,
+    spread_mode: SpreadMode,
+    bounds_sink: Option<PageBoundsList>,
     cx: &mut Context<IrisApp>,
-) -> AnyElement {
-    if fixed.kind == FixedKind::Slides {
-        return render_slides_continuous(reader, fixed, palette, window, cx);
-    }
+) -> Div {
+    let presentation = reader.presentation;
     let viewport = window.viewport_size();
     let (width_px, height_px) = IrisApp::page_render_dimensions(
         fixed,
         reader.zoom,
         reader.scale_factor,
         viewport,
-        true,
-        false,
+        continuous,
+        presentation,
+        spread_mode,
     );
-    let (page_w, page_h) = IrisApp::continuous_page_metrics(fixed, reader.zoom, window);
-    let frame_w = IrisApp::snap_centered_frame_dim(
-        viewport.width.as_f32().max(320.0),
-        page_w + 36.0,
-        page_w,
-        reader.scale_factor,
-    );
-    let (pad_y, gap_y) = IrisApp::continuous_spacing(reader.scale_factor);
-    let current = reader.page.min(fixed.page_count.saturating_sub(1));
-    let ui_scale = crate::ui::metrics::scale();
-    let scroll_h = (viewport.height.as_f32() - 110.0 * ui_scale).max(280.0);
-    let (window_start, window_end) =
-        IrisApp::continuous_visible_window(current, fixed.page_count, scroll_h, page_h, gap_y);
-    let visible_bounds: PageBoundsList = Rc::new(RefCell::new(Vec::new()));
-    let mut pages = div()
-        .w(px(frame_w))
-        .py(px(pad_y))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(gap_y));
-    let step = page_h + gap_y;
-    let top = window_start as f32 * step;
-    if top > 0.0 {
-        pages = pages.child(div().h(px(top)));
-    }
-    for page in window_start..window_end {
-        let key = crate::app::PageKey {
-            page,
+    let clip = if continuous {
+        None
+    } else {
+        IrisApp::compute_clip_rect(
+            fixed,
+            reader.zoom,
+            reader.scale_factor,
+            viewport,
+            reader.page_scroll.offset(),
             width_px,
             height_px,
-            clip: None,
-        };
-        let cache = reader
-            .page_cache
-            .resolve_for_paint(key)
-            .and_then(|(img, clip)| {
-                if clip.is_some() {
-                    reader.page_cache.resolve_full_background(page)
-                } else {
-                    Some(img)
-                }
-            });
-        let page_el = div()
-            .relative()
-            .flex_none()
-            .w(px(page_w))
-            .h(px(page_h))
-            .bg(white())
-            .rounded_sm()
-            .overflow_hidden();
-        let page_el = if let Some(cache) = cache {
-            let fit = page_image_fit(&cache, page_w, page_h);
-            page_el.child(img(cache).size_full().object_fit(fit))
-        } else {
-            page_el
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(palette.surface_soft)
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_family(ui_font())
-                        .text_color(palette.muted)
-                        .child(format!("{} {}", tr("Страница", "Page"), page + 1)),
-                )
-        };
-        let page_el = add_page_selection_overlay(page_el, reader, page, page_w, page_h, palette)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(palette.border),
-            );
-        let page_el = add_page_link_overlay(page_el, reader, page, page_w, page_h, palette, cx);
-        let has_words = reader
-            .page_words_cache
-            .get(&page)
-            .is_some_and(|words| !words.is_empty());
-        let page_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
-        pages = pages.child(wrap_selectable_page(
-            page,
-            page_el,
-            has_words,
-            Some(visible_bounds.clone()),
-            page_bounds,
-            cx,
-        ));
-    }
-    let bottom = (fixed.page_count.saturating_sub(window_end)) as f32 * step;
-    if bottom > 0.0 {
-        pages = pages.child(div().h(px(bottom)));
-    }
-    div()
-        .id("fixed-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .w_full()
-        .overflow_scroll()
-        .track_scroll(&reader.scroll)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.focus_handle.focus(window, cx);
-                this.clear_text_selection(cx);
-            }),
+            continuous,
+            presentation,
+            spread_mode,
+            page_index,
+            fixed.page_count,
         )
-        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-            if event.pressed_button == Some(MouseButton::Left)
-                && this.reader.as_ref().is_some_and(|r| r.page_selecting)
-                && let Some((page, bounds)) =
-                    pick_continuous_page(&visible_bounds.borrow(), event.position.y)
-            {
-                this.update_page_selection(page, event.position, bounds, cx);
-            }
-        }))
-        .on_scroll(cx.listener(|this, _, window, cx| {
-            this.sync_continuous_page(window, cx);
-            cx.notify();
-        }))
-        .child(pages)
-        .into_any_element()
-}
-
-fn render_fixed(
-    reader: &ReaderState,
-    fixed: &crate::doc::FixedDoc,
-    palette: &Palette,
-    window: &Window,
-    cx: &mut Context<IrisApp>,
-) -> AnyElement {
-    match fixed.kind {
-        FixedKind::Slides => render_slide(reader, fixed, palette, window, cx),
-        _ => render_page_image(reader, fixed, palette, window, cx),
-    }
-}
-
-fn page_image_fit(image: &gpui::RenderImage, display_w: f32, display_h: f32) -> ObjectFit {
-    let size = image.size(0);
-    if size.width.0 > 0 && size.height.0 > 0 && display_w > 0.0 && display_h > 0.0 {
-        let img_ratio = size.width.0 as f32 / size.height.0 as f32;
-        let disp_ratio = display_w / display_h;
-        if (img_ratio - disp_ratio).abs() < 0.002 {
-            return ObjectFit::Fill;
-        }
-    }
-    ObjectFit::Contain
-}
-
-fn render_page_image(
-    reader: &ReaderState,
-    fixed: &crate::doc::FixedDoc,
-    palette: &Palette,
-    window: &Window,
-    cx: &mut Context<IrisApp>,
-) -> AnyElement {
-    let viewport = window.viewport_size();
-    let presentation = reader.presentation;
-    let (_, _, display_w, display_h) = IrisApp::single_page_layout(
-        fixed,
-        reader.zoom,
-        reader.scale_factor,
-        viewport,
-        presentation,
-    );
-    let (_, _, frame_w, frame_h) = IrisApp::single_page_frame_size(
-        fixed,
-        reader.zoom,
-        reader.scale_factor,
-        viewport,
-        presentation,
-    );
-    let (width_px, height_px) = IrisApp::page_render_dimensions(
-        fixed,
-        reader.zoom,
-        reader.scale_factor,
-        viewport,
-        false,
-        presentation,
-    );
-    let clip = IrisApp::compute_clip_rect(
-        fixed,
-        reader.zoom,
-        reader.scale_factor,
-        viewport,
-        reader.page_scroll.offset(),
-        width_px,
-        height_px,
-        false,
-        presentation,
-    );
+    };
     let key = crate::app::PageKey {
-        page: reader.page,
+        page: page_index,
         width_px,
         height_px,
         clip,
     };
 
-    let page_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
-    let page_content: AnyElement = if let Some(error) = &reader.image_error {
+    let page_content: AnyElement = if !continuous
+        && page_index == reader.page
+        && let Some(error) = &reader.image_error
+    {
         div()
             .size_full()
             .flex()
@@ -1674,6 +1547,8 @@ fn render_page_image(
                     if let Some(reader) = this.reader.as_mut() {
                         reader.image_error = None;
                         reader.last_page_key = None;
+                        reader.last_secondary_page_key = None;
+                        reader.failed_page_keys.clear();
                     }
                     this.ensure_page_image(cx);
                     cx.notify();
@@ -1685,7 +1560,7 @@ fn render_page_image(
             let full_w = c.full_w.max(1) as f32;
             let full_h = c.full_h.max(1) as f32;
             let mut layer = div().relative().size_full();
-            if let Some(bg_img) = reader.page_cache.resolve_full_background(reader.page) {
+            if let Some(bg_img) = reader.page_cache.resolve_full_background(page_index) {
                 let fit = page_image_fit(&bg_img, display_w, display_h);
                 layer = layer.child(img(bg_img).size_full().object_fit(fit));
             }
@@ -1705,6 +1580,21 @@ fn render_page_image(
                 .object_fit(fit)
                 .into_any_element()
         }
+    } else if continuous {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.surface_soft)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_family(ui_font())
+                    .text_color(palette.muted)
+                    .child(format!("{} {}", tr("Страница", "Page"), page_index + 1)),
+            )
+            .into_any_element()
     } else {
         div()
             .size_full()
@@ -1731,29 +1621,295 @@ fn render_page_image(
         .flex_none()
         .bg(white())
         .overflow_hidden();
-    if !presentation {
+    if continuous {
+        page = page.rounded_sm();
+    } else if !presentation {
         page = page.rounded_sm().shadow_lg();
     }
     let page = page.child(page_content);
-
-    let page_index = reader.page;
-    let scroll_bounds = page_bounds.clone();
-    let page: AnyElement = if presentation {
-        add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx)
-            .into_any_element()
+    if presentation {
+        return add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
+    }
+    let page = add_page_selection_overlay(page, reader, page_index, display_w, display_h, palette);
+    let page = if continuous {
+        page.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded_sm()
+                .border_1()
+                .border_color(palette.border),
+        )
     } else {
-        let page =
-            add_page_selection_overlay(page, reader, page_index, display_w, display_h, palette);
-        let page =
-            add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
-
-        let has_words = reader
-            .page_words_cache
-            .get(&page_index)
-            .is_some_and(|words| !words.is_empty());
-        wrap_selectable_page(page_index, page, has_words, None, page_bounds, cx).into_any_element()
+        page
     };
+    let page = add_page_link_overlay(page, reader, page_index, display_w, display_h, palette, cx);
+    let has_words = reader
+        .page_words_cache
+        .get(&page_index)
+        .is_some_and(|words| !words.is_empty());
+    let out_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    wrap_selectable_page(page_index, page, has_words, bounds_sink, out_bounds, cx)
+}
 
+fn render_fixed_continuous(
+    reader: &ReaderState,
+    fixed: &crate::doc::FixedDoc,
+    palette: &Palette,
+    window: &Window,
+    spread_mode: SpreadMode,
+    cx: &mut Context<IrisApp>,
+) -> AnyElement {
+    if fixed.kind == FixedKind::Slides {
+        return render_slides_continuous(reader, fixed, palette, window, spread_mode, cx);
+    }
+    let viewport = window.viewport_size();
+    let (page_w, page_h) =
+        IrisApp::continuous_page_metrics(fixed, reader.zoom, window, spread_mode);
+    let spread_w = spread_width(page_w, spread_mode);
+    let frame_w = IrisApp::snap_centered_frame_dim(
+        viewport.width.as_f32().max(320.0),
+        spread_w + 36.0,
+        spread_w,
+        reader.scale_factor,
+    );
+    let (pad_y, gap_y) = IrisApp::continuous_spacing(reader.scale_factor);
+    let page_count = fixed.page_count;
+    let current = reader.page.min(page_count.saturating_sub(1));
+    let current_row = spread_of_page(current, spread_mode);
+    let rows = spread_count(page_count, spread_mode);
+    let ui_scale = crate::ui::metrics::scale();
+    let scroll_h = (viewport.height.as_f32() - 110.0 * ui_scale).max(280.0);
+    let (window_start, window_end) =
+        IrisApp::continuous_visible_window(current_row, rows, scroll_h, page_h, gap_y);
+    let visible_bounds: PageBoundsList = Rc::new(RefCell::new(Vec::new()));
+    let mut pages = div()
+        .w(px(frame_w))
+        .py(px(pad_y))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(gap_y));
+    let step = page_h + gap_y;
+    let top = continuous_spacer_before(window_start, step, gap_y);
+    if top > 0.0 {
+        pages = pages.child(div().h(px(top)));
+    }
+    for row_index in window_start..window_end {
+        let (left, right) = spread_pages(row_index, page_count, spread_mode);
+        if spread_mode.two_page() {
+            let mut row = div()
+                .w(px(spread_w))
+                .h(px(page_h))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(SPREAD_GAP));
+            if let Some(page) = left {
+                row = row.child(render_fixed_page_box(
+                    reader,
+                    fixed,
+                    palette,
+                    window,
+                    page,
+                    page_w,
+                    page_h,
+                    true,
+                    spread_mode,
+                    Some(visible_bounds.clone()),
+                    cx,
+                ));
+            } else {
+                row = row.child(div().w(px(page_w)).h(px(page_h)).flex_none());
+            }
+            if let Some(page) = right {
+                row = row.child(render_fixed_page_box(
+                    reader,
+                    fixed,
+                    palette,
+                    window,
+                    page,
+                    page_w,
+                    page_h,
+                    true,
+                    spread_mode,
+                    Some(visible_bounds.clone()),
+                    cx,
+                ));
+            } else {
+                row = row.child(div().w(px(page_w)).h(px(page_h)).flex_none());
+            }
+            pages = pages.child(row);
+        } else if let Some(page) = left {
+            pages = pages.child(render_fixed_page_box(
+                reader,
+                fixed,
+                palette,
+                window,
+                page,
+                page_w,
+                page_h,
+                true,
+                spread_mode,
+                Some(visible_bounds.clone()),
+                cx,
+            ));
+        }
+    }
+    let bottom = continuous_spacer_after(rows, window_end, step, gap_y);
+    if bottom > 0.0 {
+        pages = pages.child(div().h(px(bottom)));
+    }
+    div()
+        .id("fixed-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .overflow_scroll()
+        .track_scroll(&reader.scroll)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.focus_handle.focus(window, cx);
+                this.clear_text_selection(cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button == Some(MouseButton::Left)
+                && this.reader.as_ref().is_some_and(|r| r.page_selecting)
+                && let Some((page, bounds)) = pick_page_at(&visible_bounds.borrow(), event.position)
+            {
+                this.update_page_selection(page, event.position, bounds, cx);
+            }
+        }))
+        .on_scroll(cx.listener(|this, _, window, cx| {
+            this.sync_continuous_page(window, cx);
+            cx.notify();
+        }))
+        .child(pages)
+        .into_any_element()
+}
+
+fn render_fixed(
+    reader: &ReaderState,
+    fixed: &crate::doc::FixedDoc,
+    palette: &Palette,
+    window: &Window,
+    spread_mode: SpreadMode,
+    cx: &mut Context<IrisApp>,
+) -> AnyElement {
+    match fixed.kind {
+        FixedKind::Slides => render_slide(reader, fixed, palette, window, spread_mode, cx),
+        _ => render_page_image(reader, fixed, palette, window, spread_mode, cx),
+    }
+}
+
+fn page_image_fit(image: &gpui::RenderImage, display_w: f32, display_h: f32) -> ObjectFit {
+    let size = image.size(0);
+    if size.width.0 > 0 && size.height.0 > 0 && display_w > 0.0 && display_h > 0.0 {
+        let img_ratio = size.width.0 as f32 / size.height.0 as f32;
+        let disp_ratio = display_w / display_h;
+        if (img_ratio - disp_ratio).abs() < 0.002 {
+            return ObjectFit::Fill;
+        }
+    }
+    ObjectFit::Contain
+}
+
+fn render_page_image(
+    reader: &ReaderState,
+    fixed: &crate::doc::FixedDoc,
+    palette: &Palette,
+    window: &Window,
+    spread_mode: SpreadMode,
+    cx: &mut Context<IrisApp>,
+) -> AnyElement {
+    let viewport = window.viewport_size();
+    let presentation = reader.presentation;
+    let (_, _, display_w, display_h) = IrisApp::page_layout(
+        fixed,
+        reader.zoom,
+        reader.scale_factor,
+        viewport,
+        presentation,
+        spread_mode,
+    );
+    let (_, _, frame_w, frame_h) = IrisApp::page_spread_frame_size(
+        fixed,
+        reader.zoom,
+        reader.scale_factor,
+        viewport,
+        presentation,
+        spread_mode,
+    );
+    let page_count = fixed.page_count;
+    let current = reader.page.min(page_count.saturating_sub(1));
+    let (left, right) = spread_pages(
+        spread_of_page(current, spread_mode),
+        page_count,
+        spread_mode,
+    );
+    let bounds_list: PageBoundsList = Rc::new(RefCell::new(Vec::new()));
+    let spread_w = spread_width(display_w, spread_mode);
+    let mut row = div()
+        .w(px(spread_w))
+        .h(px(display_h))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPREAD_GAP));
+    if spread_mode.two_page() {
+        if let Some(page) = left {
+            row = row.child(render_fixed_page_box(
+                reader,
+                fixed,
+                palette,
+                window,
+                page,
+                display_w,
+                display_h,
+                false,
+                spread_mode,
+                Some(bounds_list.clone()),
+                cx,
+            ));
+        } else {
+            row = row.child(div().w(px(display_w)).h(px(display_h)).flex_none());
+        }
+        if let Some(page) = right {
+            row = row.child(render_fixed_page_box(
+                reader,
+                fixed,
+                palette,
+                window,
+                page,
+                display_w,
+                display_h,
+                false,
+                spread_mode,
+                Some(bounds_list.clone()),
+                cx,
+            ));
+        } else {
+            row = row.child(div().w(px(display_w)).h(px(display_h)).flex_none());
+        }
+    } else if let Some(page) = left {
+        row = row.child(render_fixed_page_box(
+            reader,
+            fixed,
+            palette,
+            window,
+            page,
+            display_w,
+            display_h,
+            false,
+            spread_mode,
+            Some(bounds_list.clone()),
+            cx,
+        ));
+    }
+    let scroll_bounds = bounds_list;
     div()
         .id("page-scroll")
         .flex_1()
@@ -1770,9 +1926,10 @@ fn render_page_image(
         )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
             if event.pressed_button == Some(MouseButton::Left)
-                && let Some(bounds) = scroll_bounds.get()
+                && this.reader.as_ref().is_some_and(|r| r.page_selecting)
+                && let Some((page, bounds)) = pick_page_at(&scroll_bounds.borrow(), event.position)
             {
-                this.update_page_selection(page_index, event.position, bounds, cx);
+                this.update_page_selection(page, event.position, bounds, cx);
             }
         }))
         .on_scroll(cx.listener(|this, _, _, cx| {
@@ -1785,7 +1942,7 @@ fn render_page_image(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(page),
+                .child(row),
         )
         .into_any_element()
 }
@@ -1951,14 +2108,20 @@ fn render_slides_continuous(
     fixed: &crate::doc::FixedDoc,
     palette: &Palette,
     window: &Window,
+    spread_mode: SpreadMode,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
     let viewport = window.viewport_size();
-    let (slide_w, slide_h) = IrisApp::continuous_page_metrics(fixed, reader.zoom, window);
-    let frame_w = viewport.width.as_f32().max(slide_w + 36.0);
-    let current = reader.page.min(fixed.page_count.saturating_sub(1));
-    let window_start = current.saturating_sub(2);
-    let window_end = (current + 3).min(fixed.page_count);
+    let (slide_w, slide_h) =
+        IrisApp::continuous_page_metrics(fixed, reader.zoom, window, spread_mode);
+    let spread_w = spread_width(slide_w, spread_mode);
+    let frame_w = viewport.width.as_f32().max(spread_w + 36.0);
+    let page_count = fixed.page_count;
+    let current = reader.page.min(page_count.saturating_sub(1));
+    let rows = spread_count(page_count, spread_mode);
+    let current_row = spread_of_page(current, spread_mode);
+    let window_start = current_row.saturating_sub(2);
+    let window_end = (current_row + 3).min(rows);
     let mut slides = div()
         .w(px(frame_w))
         .py(px(18.))
@@ -1966,17 +2129,49 @@ fn render_slides_continuous(
         .flex_col()
         .items_center()
         .gap(px(16.));
-    let top = window_start as f32 * (slide_h + 16.0);
+    let step = slide_h + 16.0;
+    let top = continuous_spacer_before(window_start, step, 16.0);
     if top > 0.0 {
         slides = slides.child(div().h(px(top)));
     }
-    for slide_index in window_start..window_end {
-        if let Some(slide) = fixed.slides.get(slide_index) {
+    for row_index in window_start..window_end {
+        let (left, right) = spread_pages(row_index, page_count, spread_mode);
+        if spread_mode.two_page() {
+            let mut row = div()
+                .w(px(spread_w))
+                .h(px(slide_h))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(SPREAD_GAP));
+            for slot in [left, right] {
+                if let Some(slide_index) = slot
+                    && let Some(slide) = fixed.slides.get(slide_index)
+                {
+                    row = row.child(render_slide_card(
+                        reader,
+                        slide,
+                        slide_index,
+                        page_count,
+                        slide_w,
+                        slide_h,
+                        palette,
+                        cx,
+                    ));
+                } else {
+                    row = row.child(div().w(px(slide_w)).h(px(slide_h)).flex_none());
+                }
+            }
+            slides = slides.child(row);
+        } else if let Some(slide_index) = left
+            && let Some(slide) = fixed.slides.get(slide_index)
+        {
             slides = slides.child(render_slide_card(
                 reader,
                 slide,
                 slide_index,
-                fixed.page_count,
+                page_count,
                 slide_w,
                 slide_h,
                 palette,
@@ -1984,7 +2179,7 @@ fn render_slides_continuous(
             ));
         }
     }
-    let bottom = (fixed.page_count.saturating_sub(window_end)) as f32 * (slide_h + 16.0);
+    let bottom = continuous_spacer_after(rows, window_end, step, 16.0);
     if bottom > 0.0 {
         slides = slides.child(div().h(px(bottom)));
     }
@@ -2015,43 +2210,72 @@ fn render_slide(
     fixed: &crate::doc::FixedDoc,
     palette: &Palette,
     window: &Window,
+    spread_mode: SpreadMode,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
-    let Some(slide) = fixed.slides.get(reader.page) else {
+    if fixed.slides.get(reader.page).is_none() {
         return div().flex_1().into_any_element();
-    };
-    let slide_index = reader.page;
+    }
     let viewport = window.viewport_size();
     let presentation = reader.presentation;
-    let header = ui_px(HEADER_HEIGHT).as_f32();
-    let footer = ui_px(FOOTER_HEIGHT).as_f32();
-    let avail_w = if presentation {
-        viewport.width.as_f32().max(320.0)
-    } else {
-        (viewport.width.as_f32() - 80.0).max(320.0)
-    };
-    let avail_h = if presentation {
-        viewport.height.as_f32().max(260.0)
-    } else {
-        (viewport.height.as_f32() - header - footer - 40.0).max(260.0)
-    };
-    let fit_w = avail_w.min(avail_h * 16.0 / 9.0);
-    let zoom = reader.zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
-    let slide_w = (fit_w * zoom).max(160.0);
-    let slide_h = slide_w * 9.0 / 16.0;
-    let pad = if presentation { 0.0 } else { 36.0 };
-    let frame_w = avail_w.max(slide_w + pad);
-    let frame_h = avail_h.max(slide_h + pad);
-    let slide = render_slide_card(
-        reader,
-        slide,
-        slide_index,
-        fixed.page_count,
-        slide_w,
-        slide_h,
-        palette,
-        cx,
+    let (avail_w, avail_h, slide_w, slide_h) = IrisApp::slide_page_layout(
+        reader.zoom,
+        reader.scale_factor,
+        viewport,
+        presentation,
+        spread_mode,
     );
+    let pad = if presentation { 0.0 } else { 36.0 };
+    let spread_w = spread_width(slide_w, spread_mode);
+    let frame_w = avail_w.max(spread_w + pad);
+    let frame_h = avail_h.max(slide_h + pad);
+    let page_count = fixed.page_count;
+    let current = reader.page.min(page_count.saturating_sub(1));
+    let (left, right) = spread_pages(
+        spread_of_page(current, spread_mode),
+        page_count,
+        spread_mode,
+    );
+    let mut row = div()
+        .w(px(spread_w))
+        .h(px(slide_h))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPREAD_GAP));
+    if spread_mode.two_page() {
+        for slot in [left, right] {
+            if let Some(slide_index) = slot
+                && let Some(slide) = fixed.slides.get(slide_index)
+            {
+                row = row.child(render_slide_card(
+                    reader,
+                    slide,
+                    slide_index,
+                    page_count,
+                    slide_w,
+                    slide_h,
+                    palette,
+                    cx,
+                ));
+            } else {
+                row = row.child(div().w(px(slide_w)).h(px(slide_h)).flex_none());
+            }
+        }
+    } else if let Some(slide_index) = left
+        && let Some(slide) = fixed.slides.get(slide_index)
+    {
+        row = row.child(render_slide_card(
+            reader,
+            slide,
+            slide_index,
+            page_count,
+            slide_w,
+            slide_h,
+            palette,
+            cx,
+        ));
+    }
 
     div()
         .id("slide-scroll")
@@ -2074,7 +2298,7 @@ fn render_slide(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(slide),
+                .child(row),
         )
         .into_any_element()
 }
@@ -2429,11 +2653,33 @@ fn render_footer(
     cx: &mut Context<IrisApp>,
 ) -> Div {
     let continuous = settings.continuous;
+    let spread_mode = if reader.presentation {
+        SpreadMode::Single
+    } else {
+        reader.spread
+    };
     let mut left = div().flex().items_center().gap(px(5.));
     let mut right = div().flex().items_center().gap(px(6.));
     match &reader.doc.content {
         Content::Fixed(fixed) => {
             let count = fixed.page_count.max(1);
+            let label = if spread_mode.two_page() && !reader.presentation {
+                let (left_page, right_page) = spread_pages(
+                    spread_of_page(reader.page, spread_mode),
+                    fixed.page_count,
+                    spread_mode,
+                );
+                match (left_page, right_page) {
+                    (Some(left), Some(right)) => {
+                        format!("{}–{} / {}", left + 1, right + 1, count)
+                    }
+                    (Some(left), None) => format!("{} / {}", left + 1, count),
+                    (None, Some(right)) => format!("{} / {}", right + 1, count),
+                    (None, None) => format!("0 / {}", count),
+                }
+            } else {
+                format!("{} / {}", reader.page + 1, count)
+            };
             left = left
                 .child(icon_button(
                     "page-prev",
@@ -2445,19 +2691,27 @@ fn render_footer(
                         let target = this
                             .reader
                             .as_ref()
-                            .map(|reader| reader.page.saturating_sub(1))
+                            .map(|reader| {
+                                let count = fixed_page_count(&reader.doc);
+                                let mode = if reader.presentation {
+                                    SpreadMode::Single
+                                } else {
+                                    reader.spread
+                                };
+                                spread_step_page(reader.page, count, mode, false)
+                            })
                             .unwrap_or(0);
                         this.jump_to_page(target, cx);
                     }),
                 ))
                 .child(
                     div()
-                        .min_w(px(62.))
+                        .min_w(px(76.))
                         .text_center()
                         .text_size(px(10.5))
                         .font_family(MONO)
                         .text_color(palette.text_soft)
-                        .child(format!("{} / {}", reader.page + 1, count)),
+                        .child(label),
                 )
                 .child(icon_button(
                     "page-next",
@@ -2471,7 +2725,12 @@ fn render_footer(
                             .as_ref()
                             .map(|reader| {
                                 let count = fixed_page_count(&reader.doc);
-                                (reader.page + 1).min(count.saturating_sub(1))
+                                let mode = if reader.presentation {
+                                    SpreadMode::Single
+                                } else {
+                                    reader.spread
+                                };
+                                spread_step_page(reader.page, count, mode, true)
                             })
                             .unwrap_or(0);
                         this.jump_to_page(target, cx);
@@ -2756,6 +3015,127 @@ fn render_footer(
         .child(right)
 }
 
+fn render_reader_settings(
+    reader: &ReaderState,
+    palette: &Palette,
+    cx: &mut Context<IrisApp>,
+) -> AnyElement {
+    let lang = current();
+    let options = [
+        (
+            SpreadMode::Single,
+            tr("Показывать по одной странице", "Show one page at a time"),
+        ),
+        (
+            SpreadMode::EvenOdd,
+            tr(
+                "Чётная страница слева, нечётная справа",
+                "Even page on the left, odd on the right",
+            ),
+        ),
+        (
+            SpreadMode::OddEven,
+            tr(
+                "Нечётная страница слева, чётная справа",
+                "Odd page on the left, even on the right",
+            ),
+        ),
+    ];
+    let rows = SpreadMode::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, mode)| {
+            let active = reader.spread == mode;
+            let description = options
+                .iter()
+                .find(|(option, _)| *option == mode)
+                .map(|(_, description)| *description)
+                .unwrap_or("");
+            div()
+                .id(("reader-spread-mode", index))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .p(px(12.))
+                .rounded_xl()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if active {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .bg(if active {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .hover(move |style| style.bg(palette.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_spread_mode(mode, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { palette.accent } else { palette.text })
+                                .child(mode.label(lang)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(palette.muted)
+                                .child(description),
+                        ),
+                )
+                .when(active, |row| {
+                    row.child(crate::ui::icon(icons::CHECK, 14.0, palette.accent))
+                })
+        });
+
+    div()
+        .id("reader-settings-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .p(px(16.))
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.muted)
+                .child(tr("Страницы документа", "Document pages")),
+        )
+        .children(rows)
+        .child(
+            div()
+                .mt(px(6.))
+                .text_size(px(10.5))
+                .line_height(px(15.))
+                .text_color(palette.muted)
+                .child(tr(
+                    "Настройка сохраняется для этого документа и действует в режимах «Страницы» и «Лента». В презентации всегда одна страница.",
+                    "Saved for this document and used in both Pages and Scroll modes. Presentation always shows one page.",
+                )),
+        )
+        .into_any_element()
+}
+
 fn render_panel(
     app: &IrisApp,
     reader: &ReaderState,
@@ -2772,6 +3152,7 @@ fn render_panel(
         ReaderPanel::Contents => tr("Содержание", "Contents"),
         ReaderPanel::Search => tr("Поиск", "Search"),
         ReaderPanel::Bookmarks => tr("Закладки", "Bookmarks"),
+        ReaderPanel::Settings => tr("Настройки чтения", "Reading settings"),
         ReaderPanel::None => "",
     };
 
@@ -2779,6 +3160,7 @@ fn render_panel(
         ReaderPanel::Contents => render_contents(reader, palette, cx),
         ReaderPanel::Search => render_search(app, reader, palette, cx),
         ReaderPanel::Bookmarks => render_bookmarks(reader, bookmarks, palette, cx),
+        ReaderPanel::Settings => render_reader_settings(reader, palette, cx),
         ReaderPanel::None => div().into_any_element(),
     };
 

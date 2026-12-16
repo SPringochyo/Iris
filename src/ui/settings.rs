@@ -18,6 +18,7 @@ const DIALOG_WIDTH: f32 = 620.0;
 pub(crate) fn render_settings_modal(
     app: &mut IrisApp,
     progress: f32,
+    window: &Window,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
     let palette = app.palette();
@@ -27,6 +28,8 @@ pub(crate) fn render_settings_modal(
     let fade = progress.clamp(0.0, 1.0);
     let frame_scale = 0.94 + 0.06 * progress.clamp(0.0, 1.04);
     let offset_y = 14.0 * (1.0 - progress.clamp(0.0, 1.04));
+    let ui_scale = crate::ui::metrics::scale();
+    let body_max_h = (window.viewport_size().height.as_f32() / ui_scale - 44.0).clamp(280.0, 820.0);
 
     let body = div()
         .id("settings-dialog-scroll")
@@ -34,7 +37,7 @@ pub(crate) fn render_settings_modal(
         .flex_col()
         .flex_none()
         .w(px(DIALOG_WIDTH))
-        .max_h(px(820.))
+        .max_h(px(body_max_h))
         .overflow_y_scroll()
         .child(
             div()

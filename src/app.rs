@@ -26,8 +26,8 @@ use crate::ui::metrics::px;
 use crate::doc::Document;
 use crate::i18n::{self, Language, tr};
 use crate::model::{
-    Book, Format, Library, ensure_dirs, import_paths, load_library, looks_like_text, now_ts,
-    save_library, scan_folder,
+    Book, Format, Library, SpreadMode, ensure_dirs, import_paths, load_library, looks_like_text,
+    now_ts, save_library, scan_folder,
 };
 use crate::text_field::{FieldColors, TextField};
 use crate::theme::{AccentColor, Palette, ThemeKind, ui_font};
@@ -35,6 +35,166 @@ use crate::ui::{ButtonKind, action_button, icons};
 
 pub(crate) const MIN_READER_ZOOM: f32 = 0.5;
 pub(crate) const MAX_READER_ZOOM: f32 = 5.0;
+pub(crate) const SPREAD_GAP: f32 = 16.0;
+
+pub(crate) fn spread_count(page_count: usize, mode: SpreadMode) -> usize {
+    match mode {
+        SpreadMode::Single => page_count,
+        SpreadMode::OddEven => page_count.div_ceil(2),
+        SpreadMode::EvenOdd => {
+            if page_count == 0 {
+                0
+            } else {
+                page_count / 2 + 1
+            }
+        }
+    }
+}
+
+pub(crate) fn spread_of_page(page: usize, mode: SpreadMode) -> usize {
+    match mode {
+        SpreadMode::Single => page,
+        SpreadMode::OddEven => page / 2,
+        SpreadMode::EvenOdd => page.div_ceil(2),
+    }
+}
+
+pub(crate) fn spread_pages(
+    spread: usize,
+    page_count: usize,
+    mode: SpreadMode,
+) -> (Option<usize>, Option<usize>) {
+    if spread >= spread_count(page_count, mode) {
+        return (None, None);
+    }
+    match mode {
+        SpreadMode::Single => (Some(spread), None),
+        SpreadMode::OddEven => {
+            let left = spread * 2;
+            let right = left + 1;
+            (
+                (left < page_count).then_some(left),
+                (right < page_count).then_some(right),
+            )
+        }
+        SpreadMode::EvenOdd => {
+            let right = spread * 2;
+            let left = spread.checked_sub(1).map(|index| index * 2 + 1);
+            (
+                left.filter(|page| *page < page_count),
+                (right < page_count).then_some(right),
+            )
+        }
+    }
+}
+
+pub(crate) fn spread_first_page(
+    spread: usize,
+    page_count: usize,
+    mode: SpreadMode,
+) -> Option<usize> {
+    let (left, right) = spread_pages(spread, page_count, mode);
+    left.or(right)
+}
+
+pub(crate) fn spread_last_page(
+    spread: usize,
+    page_count: usize,
+    mode: SpreadMode,
+) -> Option<usize> {
+    let (left, right) = spread_pages(spread, page_count, mode);
+    right.or(left)
+}
+
+pub(crate) fn spread_step_page(
+    page: usize,
+    page_count: usize,
+    mode: SpreadMode,
+    forward: bool,
+) -> usize {
+    if page_count == 0 {
+        return 0;
+    }
+    let page = page.min(page_count - 1);
+    if !mode.two_page() {
+        return if forward {
+            (page + 1).min(page_count - 1)
+        } else {
+            page.saturating_sub(1)
+        };
+    }
+    let spread = spread_of_page(page, mode);
+    let count = spread_count(page_count, mode);
+    let target = if forward {
+        if spread + 1 >= count {
+            return page;
+        }
+        spread + 1
+    } else {
+        if spread == 0 {
+            return page;
+        }
+        spread - 1
+    };
+    spread_first_page(target, page_count, mode).unwrap_or(page)
+}
+
+pub(crate) fn spread_width(page_width: f32, mode: SpreadMode) -> f32 {
+    if mode.two_page() {
+        page_width * 2.0 + SPREAD_GAP
+    } else {
+        page_width
+    }
+}
+
+fn page_within_prefetch_window(page: usize, current: usize, mode: SpreadMode) -> bool {
+    if mode.two_page() {
+        spread_of_page(page, mode).abs_diff(spread_of_page(current, mode)) <= 2
+    } else {
+        page.abs_diff(current) <= 3
+    }
+}
+
+fn fixed_target_pages(
+    current: usize,
+    page_count: usize,
+    mode: SpreadMode,
+    continuous: bool,
+    extra: Option<usize>,
+) -> Vec<usize> {
+    let mut targets = Vec::new();
+    if page_count == 0 {
+        return targets;
+    }
+    let current = current.min(page_count - 1);
+    let spread = spread_of_page(current, mode);
+    let rows = spread_count(page_count, mode);
+    let first_spread = if continuous {
+        spread.saturating_sub(1)
+    } else {
+        spread
+    };
+    let last_spread = if continuous {
+        (spread + 1).min(rows.saturating_sub(1))
+    } else {
+        spread
+    };
+    for row in first_spread..=last_spread {
+        let (left, right) = spread_pages(row, page_count, mode);
+        for page in left.into_iter().chain(right) {
+            if !targets.contains(&page) {
+                targets.push(page);
+            }
+        }
+    }
+    if let Some(extra) = extra
+        && extra < page_count
+        && !targets.contains(&extra)
+    {
+        targets.push(extra);
+    }
+    targets
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Screen {
@@ -58,6 +218,7 @@ pub(crate) enum ReaderPanel {
     Contents,
     Search,
     Bookmarks,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +237,8 @@ pub(crate) struct SearchHit {
 
 pub(crate) const L1_PAGE_CACHE_CAPACITY: usize = 5;
 pub(crate) const L1_PAGE_CACHE_MAX_BYTES: usize = 40 * 1024 * 1024;
+pub(crate) const TWO_PAGE_L1_PAGE_CACHE_CAPACITY: usize = 8;
+pub(crate) const TWO_PAGE_L1_PAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const L1_PAGE_CACHE_MIN_ENTRIES: usize = 2;
 pub(crate) const L2_THUMB_CACHE_CAPACITY: usize = 24;
 pub(crate) const L2_THUMB_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -117,6 +280,7 @@ pub(crate) struct PageKey {
 pub(crate) struct PageCache {
     pub l1: LruCache<PageKey, Arc<gpui::RenderImage>>,
     pub l1_bytes: usize,
+    l1_max_bytes: usize,
     pub l2_thumbs: LruCache<usize, Arc<gpui::RenderImage>>,
     pub l2_bytes: usize,
     pub pending_gpu_drops: Vec<Arc<gpui::RenderImage>>,
@@ -127,6 +291,7 @@ impl PageCache {
         Self {
             l1: LruCache::new(NonZeroUsize::new(L1_PAGE_CACHE_CAPACITY).unwrap()),
             l1_bytes: 0,
+            l1_max_bytes: L1_PAGE_CACHE_MAX_BYTES,
             l2_thumbs: LruCache::new(NonZeroUsize::new(L2_THUMB_CACHE_CAPACITY).unwrap()),
             l2_bytes: 0,
             pending_gpu_drops: Vec::new(),
@@ -169,7 +334,7 @@ impl PageCache {
             self.pending_gpu_drops.push(replaced);
         }
         while self.l1.len() >= L1_PAGE_CACHE_MIN_ENTRIES
-            && self.l1_bytes + new_bytes > L1_PAGE_CACHE_MAX_BYTES
+            && self.l1_bytes + new_bytes > self.l1_max_bytes
         {
             if let Some((_, evicted)) = self.l1.pop_lru() {
                 self.l1_bytes = self
@@ -187,6 +352,46 @@ impl PageCache {
             self.pending_gpu_drops.push(evicted);
         }
         self.l1_bytes += new_bytes;
+    }
+
+    /// Two-page spreads cache visible rows (two pages per row) within a larger
+    /// budget; single-page mode keeps the original limits.
+    pub fn set_two_page(&mut self, enabled: bool) {
+        let (capacity, max_bytes) = if enabled {
+            (
+                TWO_PAGE_L1_PAGE_CACHE_CAPACITY,
+                TWO_PAGE_L1_PAGE_CACHE_MAX_BYTES,
+            )
+        } else {
+            (L1_PAGE_CACHE_CAPACITY, L1_PAGE_CACHE_MAX_BYTES)
+        };
+        if self.l1_max_bytes == max_bytes && self.l1.cap().get() == capacity {
+            return;
+        }
+        self.l1_max_bytes = max_bytes;
+        while self.l1.len() > capacity {
+            let Some((_, evicted)) = self.l1.pop_lru() else {
+                break;
+            };
+            self.l1_bytes = self
+                .l1_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&evicted));
+            self.pending_gpu_drops.push(evicted);
+        }
+        self.l1.resize(NonZeroUsize::new(capacity).unwrap());
+        while self.l1.len() > L1_PAGE_CACHE_MIN_ENTRIES && self.l1_bytes > max_bytes {
+            let Some((_, evicted)) = self.l1.pop_lru() else {
+                break;
+            };
+            self.l1_bytes = self
+                .l1_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&evicted));
+            self.pending_gpu_drops.push(evicted);
+        }
+    }
+
+    pub fn l1_max_bytes(&self) -> usize {
+        self.l1_max_bytes
     }
 
     pub fn insert_l2(&mut self, page: usize, thumb: Arc<gpui::RenderImage>) {
@@ -353,6 +558,7 @@ pub(crate) struct ReaderState {
     pub doc: Document,
     pub page: usize,
     pub zoom: f32,
+    pub spread: SpreadMode,
     pub panel: ReaderPanel,
     pub scroll: ScrollHandle,
     pub page_scroll: ScrollHandle,
@@ -391,6 +597,8 @@ pub(crate) struct ReaderState {
     pub nav_generation: Arc<AtomicU64>,
     pub active_page: Arc<AtomicUsize>,
     pub last_page_key: Option<PageKey>,
+    pub last_secondary_page_key: Option<PageKey>,
+    pub failed_page_keys: HashSet<PageKey>,
     pub image_error: Option<String>,
     pub footer_scrollbar_drag: Rc<RefCell<Option<f32>>>,
     pub toc_collapsed: HashSet<usize>,
@@ -402,7 +610,7 @@ pub(crate) struct ReaderState {
     pub presentation_exiting_fullscreen: bool,
     pub presentation_restore_zoom: Option<f32>,
     pub pending_continuous_page: Option<usize>,
-    pub continuous_layout: Option<(u32, u32, u32, u32)>,
+    pub continuous_layout: Option<(u32, u32, u32, u32, u32)>,
     pub pending_flow_link: Option<String>,
     pub pan: Option<ReaderPan>,
 }
@@ -460,6 +668,7 @@ impl ReaderState {
             doc,
             page,
             zoom: 1.0,
+            spread: book.spread,
             panel: ReaderPanel::None,
             scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
@@ -498,6 +707,8 @@ impl ReaderState {
             nav_generation: Arc::new(AtomicU64::new(0)),
             active_page: Arc::new(AtomicUsize::new(page)),
             last_page_key: None,
+            last_secondary_page_key: None,
+            failed_page_keys: HashSet::new(),
             image_error: None,
             footer_scrollbar_drag: Rc::new(RefCell::new(None)),
             toc_collapsed,
@@ -2574,7 +2785,8 @@ impl IrisApp {
         let Some(index) = self.book_index(reader.book_id) else {
             return;
         };
-        let (progress, page) = compute_progress(reader);
+        let mode = self.effective_spread_mode(reader);
+        let (progress, page) = compute_progress(reader, mode);
         let book = &mut self.library.books[index];
         let changed = (book.progress - progress).abs() > f32::EPSILON
             || book.page != page
@@ -2741,6 +2953,72 @@ impl IrisApp {
         self.library.settings.continuous && !self.is_presentation()
     }
 
+    pub(crate) fn effective_spread_mode(&self, reader: &ReaderState) -> SpreadMode {
+        if reader.presentation {
+            SpreadMode::Single
+        } else {
+            reader.spread
+        }
+    }
+
+    pub(crate) fn set_spread_mode(&mut self, mode: SpreadMode, cx: &mut Context<Self>) {
+        let Some(book_id) = self.reader.as_ref().map(|reader| reader.book_id) else {
+            return;
+        };
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.spread == mode)
+            && self
+                .book_by_id(book_id)
+                .is_some_and(|book| book.spread == mode)
+        {
+            return;
+        }
+        if let Some(index) = self.book_index(book_id)
+            && self.library.books[index].spread != mode
+        {
+            self.library.books[index].spread = mode;
+            self.mark_library_dirty();
+        }
+        let continuous = self.is_continuous();
+        let mut fixed_open = false;
+        if let Some(reader) = self.reader.as_mut()
+            && matches!(reader.doc.content, crate::doc::Content::Fixed(_))
+        {
+            fixed_open = true;
+            reader.spread = mode;
+            reader.page_cache.set_two_page(mode.two_page());
+            reader.last_page_key = None;
+            reader.last_secondary_page_key = None;
+            reader.failed_page_keys.clear();
+            reader.image_error = None;
+            reader.wheel_accum = 0.0;
+            reader.page_selection = None;
+            reader.page_selecting = false;
+            reader.page_drag_start = None;
+            reader.page_dragged = false;
+            reader.flow_selection = FlowSelection::default();
+            reader.pending_flow_link = None;
+            reader.pending_continuous_page = None;
+            reader.presentation_exiting_fullscreen = false;
+            reader.continuous_layout = None;
+            if !continuous {
+                reader.page_scroll.set_offset(point(px(0.), px(0.)));
+            }
+        }
+        if fixed_open {
+            self.ensure_page_image(cx);
+            self.ensure_page_words(cx);
+            self.ensure_page_links(cx);
+            if !continuous {
+                self.schedule_center_page(cx);
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     pub(crate) fn enter_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen != Screen::Reader {
             return;
@@ -2813,11 +3091,17 @@ impl IrisApp {
         if self.library.settings.continuous
             && let crate::doc::Content::Fixed(fixed) = &reader.doc.content
         {
+            let mode = if reader.presentation {
+                SpreadMode::Single
+            } else {
+                reader.spread
+            };
             reader.pending_continuous_page = Some(reader.page);
             reader.continuous_layout = None;
-            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window);
+            let spread_index = spread_of_page(reader.page, mode);
+            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window, mode);
             let (pad_y, gap_y) = Self::continuous_spacing(window.scale_factor());
-            let offset = Self::continuous_page_scroll_y(reader.page, page_h, pad_y, gap_y);
+            let offset = Self::continuous_page_scroll_y(spread_index, page_h, pad_y, gap_y);
             reader.scroll.set_offset(point(px(0.), px(offset)));
         }
         self.focus_handle.focus(window, cx);
@@ -3031,6 +3315,11 @@ impl IrisApp {
             return;
         }
         let continuous = self.library.settings.continuous && !reader.presentation;
+        let mode = if reader.presentation {
+            SpreadMode::Single
+        } else {
+            reader.spread
+        };
         let page = page.min(count.saturating_sub(1));
         reader.page = page;
         if continuous {
@@ -3038,13 +3327,15 @@ impl IrisApp {
             reader.presentation_exiting_fullscreen = false;
             let max = reader.scroll.max_offset().y;
             if max > px(0.) {
-                let count = count.max(1);
+                let rows = spread_count(count, mode).max(1);
+                let spread = spread_of_page(page, mode);
                 reader
                     .scroll
-                    .set_offset(point(px(0.), -max * page as f32 / count as f32));
+                    .set_offset(point(px(0.), -max * spread as f32 / rows as f32));
             }
         }
         reader.image_error = None;
+        reader.failed_page_keys.clear();
         reader.toc_hint = None;
         reader.page_selection = None;
         reader.page_selecting = false;
@@ -3223,23 +3514,14 @@ impl IrisApp {
         let book_id = reader.book_id;
         let current = reader.page.min(fixed.page_count.saturating_sub(1));
         let book_path = book.path.clone();
-
-        let mut targets = vec![current];
-        if let Some(extra) = extra_page
-            && extra < fixed.page_count
-            && extra != current
-        {
-            targets.push(extra);
-        }
-        if self.is_continuous() {
-            let window_start = current.saturating_sub(1);
-            let window_end = (current + 2).min(fixed.page_count);
-            for page in window_start..window_end {
-                if !targets.contains(&page) {
-                    targets.push(page);
-                }
-            }
-        }
+        let mode = self.effective_spread_mode(reader);
+        let targets = fixed_target_pages(
+            current,
+            fixed.page_count,
+            mode,
+            self.is_continuous(),
+            extra_page,
+        );
 
         let mut to_load = Vec::new();
         if let Some(reader) = self.reader.as_mut() {
@@ -3272,6 +3554,15 @@ impl IrisApp {
                             .page_words_cache
                             .insert(page, result.unwrap_or_default());
                         const MAX_CACHED_WORD_PAGES: usize = 12;
+                        let mode = if reader.presentation {
+                            SpreadMode::Single
+                        } else {
+                            reader.spread
+                        };
+                        let count = fixed_page_count(&reader.doc);
+                        let current = reader.page.min(count.saturating_sub(1));
+                        let (left, right) =
+                            spread_pages(spread_of_page(current, mode), count, mode);
                         while reader.page_words_cache.len() > MAX_CACHED_WORD_PAGES {
                             let keep_range = reader.page_selection.map(ordered_page_points);
                             let evict = reader
@@ -3279,12 +3570,14 @@ impl IrisApp {
                                 .keys()
                                 .copied()
                                 .filter(|&p| {
-                                    p != reader.page
+                                    p != current
+                                        && Some(p) != left
+                                        && Some(p) != right
                                         && !keep_range.is_some_and(|(start, end)| {
                                             p >= start.page && p <= end.page
                                         })
                                 })
-                                .max_by_key(|&p| p.abs_diff(reader.page));
+                                .max_by_key(|&p| p.abs_diff(current));
                             if let Some(evict) = evict {
                                 reader.page_words_cache.remove(&evict);
                             } else {
@@ -3324,23 +3617,14 @@ impl IrisApp {
         let book_id = reader.book_id;
         let current = reader.page.min(fixed.page_count.saturating_sub(1));
         let book_path = book.path.clone();
-
-        let mut targets = vec![current];
-        if let Some(extra) = extra_page
-            && extra < fixed.page_count
-            && extra != current
-        {
-            targets.push(extra);
-        }
-        if self.is_continuous() {
-            let window_start = current.saturating_sub(1);
-            let window_end = (current + 2).min(fixed.page_count);
-            for page in window_start..window_end {
-                if !targets.contains(&page) {
-                    targets.push(page);
-                }
-            }
-        }
+        let mode = self.effective_spread_mode(reader);
+        let targets = fixed_target_pages(
+            current,
+            fixed.page_count,
+            mode,
+            self.is_continuous(),
+            extra_page,
+        );
 
         let mut to_load = Vec::new();
         if let Some(reader) = self.reader.as_mut() {
@@ -3373,13 +3657,22 @@ impl IrisApp {
                             .page_links_cache
                             .insert(page, result.unwrap_or_default());
                         const MAX_CACHED_LINK_PAGES: usize = 12;
+                        let mode = if reader.presentation {
+                            SpreadMode::Single
+                        } else {
+                            reader.spread
+                        };
+                        let count = fixed_page_count(&reader.doc);
+                        let current = reader.page.min(count.saturating_sub(1));
+                        let (left, right) =
+                            spread_pages(spread_of_page(current, mode), count, mode);
                         while reader.page_links_cache.len() > MAX_CACHED_LINK_PAGES {
                             let evict = reader
                                 .page_links_cache
                                 .keys()
                                 .copied()
-                                .filter(|&p| p != reader.page)
-                                .max_by_key(|&p| p.abs_diff(reader.page));
+                                .filter(|&p| p != current && Some(p) != left && Some(p) != right)
+                                .max_by_key(|&p| p.abs_diff(current));
                             if let Some(evict) = evict {
                                 reader.page_links_cache.remove(&evict);
                             } else {
@@ -3619,28 +3912,51 @@ impl IrisApp {
             cx.notify();
             return;
         }
-        if self
-            .reader
-            .as_ref()
-            .is_some_and(|reader| !reader.page_words_cache.contains_key(&reader.page))
-        {
+        let Some((mode, page, count)) = self.reader.as_ref().map(|reader| {
+            (
+                self.effective_spread_mode(reader),
+                reader.page,
+                fixed_page_count(&reader.doc),
+            )
+        }) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let (left, right) = spread_pages(spread_of_page(page.min(count - 1), mode), count, mode);
+        let pages: Vec<usize> = left.into_iter().chain(right).collect();
+        let missing = self.reader.as_ref().is_some_and(|reader| {
+            pages
+                .iter()
+                .any(|page| !reader.page_words_cache.contains_key(page))
+        });
+        if missing {
             self.ensure_page_words(cx);
+            return;
         }
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        let Some(words) = reader.page_words_cache.get(&reader.page) else {
-            return;
-        };
-        if !words.is_empty() {
-            let page = reader.page;
-            reader.page_selection = Some(PageSelection {
-                anchor: PagePoint { page, word: 0 },
-                focus: PagePoint {
-                    page,
-                    word: words.len() - 1,
-                },
+        let mut anchor = None;
+        let mut focus = None;
+        for page in pages {
+            let Some(words) = reader.page_words_cache.get(&page) else {
+                continue;
+            };
+            if words.is_empty() {
+                continue;
+            }
+            if anchor.is_none() {
+                anchor = Some(PagePoint { page, word: 0 });
+            }
+            focus = Some(PagePoint {
+                page,
+                word: words.len() - 1,
             });
+        }
+        if let (Some(anchor), Some(focus)) = (anchor, focus) {
+            reader.page_selection = Some(PageSelection { anchor, focus });
             reader.page_selecting = false;
             reader.page_drag_start = None;
             reader.page_dragged = true;
@@ -4098,7 +4414,8 @@ impl IrisApp {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
-        let (progress, page) = compute_progress(reader);
+        let mode = self.effective_spread_mode(reader);
+        let (progress, page) = compute_progress(reader, mode);
         let (label, section) = bookmark_label(reader);
         let Some(index) = self.book_index(reader.book_id) else {
             return;
@@ -4529,6 +4846,8 @@ impl IrisApp {
         if let Some(reader) = self.reader.as_mut() {
             reader.page_cache.clear_all();
             reader.last_page_key = None;
+            reader.last_secondary_page_key = None;
+            reader.failed_page_keys.clear();
         }
         self.flush_gpu_image_drops(window);
         self.reader_image_cache.update(cx, |cache, cx| {
@@ -4803,12 +5122,13 @@ impl IrisApp {
         )
     }
 
-    pub(crate) fn single_page_layout(
+    pub(crate) fn page_layout(
         fixed: &crate::doc::FixedDoc,
         zoom: f32,
         scale_factor: f32,
         viewport: gpui::Size<gpui::Pixels>,
         presentation: bool,
+        mode: SpreadMode,
     ) -> (f32, f32, f32, f32) {
         let zoom = zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
         let scale_factor = scale_factor.clamp(1.0, 4.0);
@@ -4824,7 +5144,13 @@ impl IrisApp {
             (viewport.height.as_f32() - 110.0 * ui_scale - 36.0).max(280.0)
         };
         let aspect = fixed.aspect.max(0.1);
-        let fit_w = avail_w.min(avail_h / aspect);
+        let fit_w = if mode.two_page() {
+            ((avail_w - SPREAD_GAP) * 0.5)
+                .max(120.0)
+                .min(avail_h / aspect)
+        } else {
+            avail_w.min(avail_h / aspect)
+        };
         let raw_w = (fit_w * zoom).max(120.0);
         let phys_w = (raw_w * scale_factor)
             .round()
@@ -4835,12 +5161,44 @@ impl IrisApp {
         (avail_w, avail_h, display_w, display_h)
     }
 
-    pub(crate) fn single_page_frame_size(
+    pub(crate) fn slide_page_layout(
+        zoom: f32,
+        _scale_factor: f32,
+        viewport: gpui::Size<gpui::Pixels>,
+        presentation: bool,
+        mode: SpreadMode,
+    ) -> (f32, f32, f32, f32) {
+        let zoom = zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
+        let ui_scale = crate::ui::metrics::scale();
+        let avail_w = if presentation {
+            viewport.width.as_f32().max(320.0)
+        } else {
+            (viewport.width.as_f32() - 80.0).max(320.0)
+        };
+        let avail_h = if presentation {
+            viewport.height.as_f32().max(260.0)
+        } else {
+            (viewport.height.as_f32() - 110.0 * ui_scale - 40.0).max(260.0)
+        };
+        let max_w = if mode.two_page() {
+            ((avail_w - SPREAD_GAP) * 0.5).max(120.0)
+        } else {
+            avail_w
+        };
+        let fit_w = max_w.min(avail_h * 16.0 / 9.0);
+        let min_w = if mode.two_page() { 120.0 } else { 160.0 };
+        let slide_w = (fit_w * zoom).max(min_w);
+        let slide_h = slide_w * 9.0 / 16.0;
+        (avail_w, avail_h, slide_w, slide_h)
+    }
+
+    pub(crate) fn page_spread_frame_size(
         fixed: &crate::doc::FixedDoc,
         zoom: f32,
         scale_factor: f32,
         viewport: gpui::Size<gpui::Pixels>,
         presentation: bool,
+        mode: SpreadMode,
     ) -> (f32, f32, f32, f32) {
         let scale_factor = scale_factor.clamp(1.0, 4.0);
         let ui_scale = crate::ui::metrics::scale();
@@ -4852,12 +5210,32 @@ impl IrisApp {
         };
         let pad = if presentation { 0.0 } else { 36.0 };
         let (_, _, display_w, display_h) =
-            Self::single_page_layout(fixed, zoom, scale_factor, viewport, presentation);
+            Self::page_layout(fixed, zoom, scale_factor, viewport, presentation, mode);
+        let spread_w = spread_width(display_w, mode);
         let frame_w =
-            Self::snap_centered_frame_dim(scroll_w, display_w + pad, display_w, scale_factor);
+            Self::snap_centered_frame_dim(scroll_w, spread_w + pad, spread_w, scale_factor);
         let frame_h =
             Self::snap_centered_frame_dim(scroll_h, display_h + pad, display_h, scale_factor);
         (scroll_w, scroll_h, frame_w, frame_h)
+    }
+
+    pub(crate) fn slide_page_frame_size(
+        zoom: f32,
+        scale_factor: f32,
+        viewport: gpui::Size<gpui::Pixels>,
+        presentation: bool,
+        mode: SpreadMode,
+    ) -> (f32, f32, f32, f32) {
+        let (avail_w, avail_h, slide_w, slide_h) =
+            Self::slide_page_layout(zoom, scale_factor, viewport, presentation, mode);
+        let pad = if presentation { 0.0 } else { 36.0 };
+        let spread_w = spread_width(slide_w, mode);
+        (
+            avail_w,
+            avail_h,
+            avail_w.max(spread_w + pad),
+            avail_h.max(slide_h + pad),
+        )
     }
 
     /// Computes exact `(width_px, height_px)` to rasterize for the current display size.
@@ -4871,16 +5249,21 @@ impl IrisApp {
         viewport: gpui::Size<gpui::Pixels>,
         continuous: bool,
         presentation: bool,
+        mode: SpreadMode,
     ) -> (u32, u32) {
         let zoom = zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
         let scale_factor = scale_factor.clamp(1.0, 4.0);
         let (_, _, display_w, display_h) =
-            Self::single_page_layout(fixed, zoom, scale_factor, viewport, presentation);
+            Self::page_layout(fixed, zoom, scale_factor, viewport, presentation, mode);
         let phys_w = (display_w * scale_factor).round().max(1.0) as u32;
         let phys_h = (display_h * scale_factor).round().max(1.0) as u32;
         let aspect = fixed.aspect.max(0.1);
         let gpu_safe_max_w = (6144.0 / aspect.max(1.0)).floor().max(320.0) as u32;
-        let use_2x = scale_factor < 1.5
+        // Two-page spreads render at exact physical resolution so both visible
+        // pages load quickly and fit in the spread-aware L1 cache instead of
+        // lingering as L2 thumbnails.
+        let use_2x = !mode.two_page()
+            && scale_factor < 1.5
             && phys_w <= SUPERSAMPLE_2X_MAX_PHYS_W
             && phys_w.saturating_mul(2) <= SUPERSAMPLE_2X_MAX_DIM
             && phys_h.saturating_mul(2) <= SUPERSAMPLE_2X_MAX_DIM;
@@ -4933,6 +5316,9 @@ impl IrisApp {
         height_px: u32,
         continuous: bool,
         presentation: bool,
+        mode: SpreadMode,
+        page: usize,
+        page_count: usize,
     ) -> Option<PageClip> {
         if continuous || fixed.kind != crate::doc::FixedKind::Pdf || fixed.pdf_session.is_none() {
             return None;
@@ -4943,10 +5329,18 @@ impl IrisApp {
             return None;
         }
         let (_, _, display_w, display_h) =
-            Self::single_page_layout(fixed, zoom, scale_factor, viewport, presentation);
+            Self::page_layout(fixed, zoom, scale_factor, viewport, presentation, mode);
         let (scroll_w, scroll_h, frame_w, frame_h) =
-            Self::single_page_frame_size(fixed, zoom, scale_factor, viewport, presentation);
-        let page_left_in_frame = ((frame_w - display_w) * 0.5).max(0.0);
+            Self::page_spread_frame_size(fixed, zoom, scale_factor, viewport, presentation, mode);
+        let spread_w = spread_width(display_w, mode);
+        let mut page_left_in_frame = ((frame_w - spread_w) * 0.5).max(0.0);
+        if mode.two_page() {
+            let spread = spread_of_page(page.min(page_count.saturating_sub(1)), mode);
+            let (left, _) = spread_pages(spread, page_count, mode);
+            if left != Some(page) {
+                page_left_in_frame += display_w + SPREAD_GAP;
+            }
+        }
         let page_top_in_frame = ((frame_h - display_h) * 0.5).max(0.0);
         let scroll_x = (-scroll_offset.x.as_f32()).max(0.0);
         let scroll_y = (-scroll_offset.y.as_f32()).max(0.0);
@@ -4992,6 +5386,7 @@ impl IrisApp {
             return None;
         }
         let continuous = self.library.settings.continuous && !reader.presentation;
+        let mode = self.effective_spread_mode(reader);
         let (width_px, height_px) = Self::page_render_dimensions(
             fixed,
             reader.zoom,
@@ -4999,6 +5394,7 @@ impl IrisApp {
             reader.viewport_size,
             continuous,
             reader.presentation,
+            mode,
         );
         let clip = if allow_clip {
             Self::compute_clip_rect(
@@ -5011,6 +5407,9 @@ impl IrisApp {
                 height_px,
                 continuous,
                 reader.presentation,
+                mode,
+                page,
+                fixed.page_count,
             )
         } else {
             None
@@ -5038,12 +5437,14 @@ impl IrisApp {
         }
         let book = self.book_by_id(reader.book_id)?;
         let path = fixed.source.clone().unwrap_or_else(|| book.path.clone());
-        let (_, _, display_w, _) = Self::single_page_layout(
+        let mode = self.effective_spread_mode(reader);
+        let (_, _, display_w, _) = Self::page_layout(
             fixed,
             reader.zoom,
             reader.scale_factor,
             reader.viewport_size,
             reader.presentation,
+            mode,
         );
         let phys_w = (display_w * reader.scale_factor).round().max(1.0) as u32;
         let lcd_text = !is_thumb && key.width_px == phys_w && reader.scale_factor.fract() == 0.0;
@@ -5083,42 +5484,79 @@ impl IrisApp {
     }
 
     pub(crate) fn ensure_page_image(&mut self, cx: &mut Context<Self>) {
-        let Some((book_id, current_page, count, is_slides)) = self.reader.as_ref().map(|r| {
-            let is_slides = fixed_kind(&r.doc) == Some(crate::doc::FixedKind::Slides);
-            (r.book_id, r.page, fixed_page_count(&r.doc), is_slides)
-        }) else {
+        let Some((book_id, current_page, count, is_slides, mode, aspect)) =
+            self.reader.as_ref().map(|r| {
+                let is_slides = fixed_kind(&r.doc) == Some(crate::doc::FixedKind::Slides);
+                let aspect = match &r.doc.content {
+                    crate::doc::Content::Fixed(fixed) => fixed.aspect.max(0.1),
+                    _ => 1.414,
+                };
+                (
+                    r.book_id,
+                    r.page,
+                    fixed_page_count(&r.doc),
+                    is_slides,
+                    self.effective_spread_mode(r),
+                    aspect,
+                )
+            })
+        else {
             return;
         };
         if is_slides || count == 0 {
             return;
         }
+        if let Some(reader) = self.reader.as_mut() {
+            reader.page_cache.set_two_page(mode.two_page());
+        }
         let continuous = self.is_continuous();
         let current = current_page.min(count.saturating_sub(1));
-        let Some((current_key, aspect)) = self.reader.as_ref().and_then(|r| {
-            let aspect = match &r.doc.content {
-                crate::doc::Content::Fixed(fixed) => fixed.aspect.max(0.1),
-                _ => 1.414,
-            };
-            self.page_key_for(r, current, true).map(|k| (k, aspect))
-        }) else {
+        let spread = spread_of_page(current, mode);
+        let (left, right) = spread_pages(spread, count, mode);
+        let visible_pages: Vec<usize> = left.into_iter().chain(right).collect();
+        let visible_keys: Vec<(usize, PageKey)> = self
+            .reader
+            .as_ref()
+            .map(|r| {
+                visible_pages
+                    .iter()
+                    .filter_map(|&page| self.page_key_for(r, page, true).map(|key| (page, key)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(current_key) = visible_keys
+            .iter()
+            .find(|(page, _)| *page == current)
+            .or_else(|| visible_keys.first())
+            .map(|(_, key)| *key)
+        else {
             return;
         };
+        let secondary_key = visible_keys
+            .iter()
+            .find(|(page, _)| *page != current)
+            .map(|(_, key)| *key);
         let thumb_h = ((L2_THUMB_WIDTH_PX as f32) * aspect).round().max(1.0) as u32;
 
         let (changed, generation) = {
             let Some(reader) = self.reader.as_mut() else {
                 return;
             };
-            let changed = reader.last_page_key != Some(current_key);
+            let changed = reader.last_page_key != Some(current_key)
+                || reader.last_secondary_page_key != secondary_key;
             if !changed && reader.image_error.is_some() {
                 return;
             }
             reader.active_page.store(current, Ordering::Relaxed);
             // Touch L1/L2 MRU if present
-            let _ = reader.page_cache.l1.get(&current_key);
-            let _ = reader.page_cache.l2_thumbs.get(&current);
+            for (page, key) in &visible_keys {
+                let _ = reader.page_cache.l1.get(key);
+                let _ = reader.page_cache.l2_thumbs.get(page);
+            }
             if changed {
                 reader.last_page_key = Some(current_key);
+                reader.last_secondary_page_key = secondary_key;
+                reader.failed_page_keys.clear();
                 reader.image_error = None;
                 (
                     true,
@@ -5130,9 +5568,11 @@ impl IrisApp {
         };
 
         if changed {
-            // Prune stale queue entries outside [current - 1 ..= current + 2] or outdated quality
-            let min_keep = current.saturating_sub(1);
-            let max_keep = (current + 2).min(count.saturating_sub(1));
+            let row_count = spread_count(count, mode);
+            let min_keep = spread_first_page(spread.saturating_sub(1), count, mode).unwrap_or(0);
+            let max_keep =
+                spread_last_page((spread + 2).min(row_count.saturating_sub(1)), count, mode)
+                    .unwrap_or(count.saturating_sub(1));
             let mut retained = VecDeque::with_capacity(self.page_queue.len());
             while let Some(job) = self.page_queue.pop_front() {
                 let keep = job.book_id == book_id
@@ -5154,22 +5594,27 @@ impl IrisApp {
         let mut front_jobs = Vec::new();
         let mut back_jobs = Vec::new();
         if let Some(reader) = self.reader.as_ref() {
-            let thumb_key = PageKey {
-                page: current,
-                width_px: L2_THUMB_WIDTH_PX,
-                height_px: thumb_h,
-                clip: None,
-            };
-            if !reader.page_cache.l1.contains(&current_key)
-                && !reader.page_cache.l2_thumbs.contains(&current)
-                && let Some(job) = self.make_page_job(reader, generation, thumb_key, true)
-            {
-                front_jobs.push(job);
-            }
-            if !reader.page_cache.l1.contains(&current_key)
-                && let Some(job) = self.make_page_job(reader, generation, current_key, false)
-            {
-                front_jobs.push(job);
+            for &(page, key) in &visible_keys {
+                if reader.failed_page_keys.contains(&key) {
+                    continue;
+                }
+                let thumb_key = PageKey {
+                    page,
+                    width_px: L2_THUMB_WIDTH_PX,
+                    height_px: thumb_h,
+                    clip: None,
+                };
+                if !reader.page_cache.l1.contains(&key)
+                    && !reader.page_cache.l2_thumbs.contains(&page)
+                    && let Some(job) = self.make_page_job(reader, generation, thumb_key, true)
+                {
+                    front_jobs.push(job);
+                }
+                if !reader.page_cache.l1.contains(&key)
+                    && let Some(job) = self.make_page_job(reader, generation, key, false)
+                {
+                    front_jobs.push(job);
+                }
             }
 
             let est_w = current_key
@@ -5182,29 +5627,38 @@ impl IrisApp {
                 .saturating_mul(est_h as usize)
                 .saturating_mul(4)
                 .max(1);
-            let l1_slots = (L1_PAGE_CACHE_MAX_BYTES / est_bytes)
-                .clamp(L1_PAGE_CACHE_MIN_ENTRIES, L1_PAGE_CACHE_CAPACITY);
+            let l1_slots = (reader.page_cache.l1_max_bytes() / est_bytes)
+                .clamp(L1_PAGE_CACHE_MIN_ENTRIES, reader.page_cache.l1.cap().get());
 
             let prefetch_neighbors_l1 = continuous
                 || (current_key.width_px <= CLIP_THRESHOLD_PX as u32
                     && current_key.height_px <= CLIP_THRESHOLD_PX as u32);
             let max_l1_neighbors = if prefetch_neighbors_l1 {
-                l1_slots.saturating_sub(1)
+                l1_slots.saturating_sub(visible_keys.len())
             } else {
                 0
             };
 
-            let mut neighbors = Vec::with_capacity(4);
-            if current + 1 < count {
-                neighbors.push(current + 1);
+            let mut neighbors = Vec::new();
+            let row_count = spread_count(count, mode);
+            let mut push_spread = |target: usize| {
+                let (left, right) = spread_pages(target, count, mode);
+                for page in left.into_iter().chain(right) {
+                    if !visible_pages.contains(&page) && !neighbors.contains(&page) {
+                        neighbors.push(page);
+                    }
+                }
+            };
+            if spread + 1 < row_count {
+                push_spread(spread + 1);
             }
-            if current > 0 {
-                neighbors.push(current - 1);
+            if spread > 0 {
+                push_spread(spread - 1);
             }
-            if current + 2 < count {
-                neighbors.push(current + 2);
+            if spread + 2 < row_count {
+                push_spread(spread + 2);
             }
-            if continuous && current + 3 < count && l1_slots >= 5 {
+            if !mode.two_page() && continuous && current + 3 < count && l1_slots >= 5 {
                 neighbors.push(current + 3);
             }
 
@@ -5223,6 +5677,7 @@ impl IrisApp {
                 if idx < max_l1_neighbors
                     && let Some(n_key) = self.page_key_for(reader, n_page, false)
                     && !reader.page_cache.l1.contains(&n_key)
+                    && !reader.failed_page_keys.contains(&n_key)
                     && let Some(job) = self.make_page_job(reader, generation, n_key, false)
                 {
                     back_jobs.push(job);
@@ -5240,14 +5695,21 @@ impl IrisApp {
     }
 
     pub(crate) fn pump_page_jobs(&mut self, cx: &mut Context<Self>) {
-        let Some((live_gen, live_page, current_book_id, kind)) = self.reader.as_ref().map(|r| {
-            (
-                r.nav_generation.clone(),
-                r.active_page.clone(),
-                r.book_id,
-                fixed_kind(&r.doc),
-            )
-        }) else {
+        let Some((live_gen, live_page, current_book_id, kind, mode)) =
+            self.reader.as_ref().map(|r| {
+                (
+                    r.nav_generation.clone(),
+                    r.active_page.clone(),
+                    r.book_id,
+                    fixed_kind(&r.doc),
+                    if r.presentation {
+                        SpreadMode::Single
+                    } else {
+                        r.spread
+                    },
+                )
+            })
+        else {
             return;
         };
         let limit = match kind {
@@ -5263,7 +5725,9 @@ impl IrisApp {
                 continue;
             }
             let cur_page = live_page.load(Ordering::Relaxed);
-            if job.book_id != current_book_id || job.key.page.abs_diff(cur_page) > 3 {
+            if job.book_id != current_book_id
+                || !page_within_prefetch_window(job.key.page, cur_page, mode)
+            {
                 self.page_jobs.remove(&job_key);
                 continue;
             }
@@ -5274,14 +5738,16 @@ impl IrisApp {
             let task = cx.background_spawn(async move {
                 // Short debounce on background neighbor prefetch so rapid scrolling skips stale pages
                 let active_p = page_ref.load(Ordering::Relaxed);
-                if !job.is_thumb && job.key.page != active_p {
+                if !job.is_thumb
+                    && spread_of_page(job.key.page, mode) != spread_of_page(active_p, mode)
+                {
                     bg.timer(Duration::from_millis(16)).await;
                 }
                 let latest_gen = gen_ref.load(Ordering::Relaxed);
                 let latest_page = page_ref.load(Ordering::Relaxed);
-                if job.key.page.abs_diff(latest_page) > 3
+                if !page_within_prefetch_window(job.key.page, latest_page, mode)
                     || (!job.is_thumb
-                        && job.key.page != latest_page
+                        && spread_of_page(job.key.page, mode) != spread_of_page(latest_page, mode)
                         && job.generation + 1 < latest_gen)
                 {
                     return (job, Ok(None));
@@ -5325,11 +5791,20 @@ impl IrisApp {
                             reader.book_id == job_book_id && reader.page == job.key.page
                         });
                         if let Some(reader) = app.reader.as_mut() {
+                            let mode = if reader.presentation {
+                                SpreadMode::Single
+                            } else {
+                                reader.spread
+                            };
                             match result {
                                 Ok(Some(render_img)) => {
                                     if job.is_thumb {
                                         reader.page_cache.insert_l2(job.key.page, render_img);
-                                    } else if job.key.page.abs_diff(reader.page) <= 3 {
+                                    } else if page_within_prefetch_window(
+                                        job.key.page,
+                                        reader.page,
+                                        mode,
+                                    ) {
                                         reader.page_cache.insert_l1(job.key, render_img);
                                         if matches_current_page {
                                             reader.image_error = None;
@@ -5338,8 +5813,11 @@ impl IrisApp {
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
-                                    if matches_current_page && !job.is_thumb {
-                                        reader.image_error = Some(err);
+                                    if !job.is_thumb {
+                                        reader.failed_page_keys.insert(job.key);
+                                        if matches_current_page {
+                                            reader.image_error = Some(err);
+                                        }
                                     }
                                 }
                             }
@@ -5362,19 +5840,17 @@ impl IrisApp {
         fixed: &crate::doc::FixedDoc,
         zoom: f32,
         window: &Window,
+        mode: SpreadMode,
     ) -> (f32, f32) {
         let viewport = window.viewport_size();
-        let scale = crate::ui::metrics::scale();
         if fixed.kind == crate::doc::FixedKind::Slides {
-            let avail_w = (viewport.width.as_f32() - 80.0).max(320.0);
-            let avail_h = (viewport.height.as_f32() - 110.0 * scale - 40.0).max(260.0);
-            let fit_w = avail_w.min(avail_h * 16.0 / 9.0);
-            let width = (fit_w * zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM)).max(160.0);
-            return (width, width * 9.0 / 16.0);
+            let (_, _, width, height) =
+                Self::slide_page_layout(zoom, window.scale_factor(), viewport, false, mode);
+            return (width, height);
         }
         let scale_factor = window.scale_factor().clamp(1.0, 4.0);
         let (_, _, width, height) =
-            Self::single_page_layout(fixed, zoom, scale_factor, viewport, false);
+            Self::page_layout(fixed, zoom, scale_factor, viewport, false, mode);
         (width, height)
     }
 
@@ -5405,13 +5881,18 @@ impl IrisApp {
         -(pad_y + page as f32 * (page_h + gap_y))
     }
 
-    fn current_continuous_layout(reader: &ReaderState, window: &Window) -> (u32, u32, u32, u32) {
+    fn current_continuous_layout(
+        reader: &ReaderState,
+        window: &Window,
+        mode: SpreadMode,
+    ) -> (u32, u32, u32, u32, u32) {
         let viewport = window.viewport_size();
         (
             viewport.width.as_f32().round().max(1.0) as u32,
             viewport.height.as_f32().round().max(1.0) as u32,
             reader.zoom.to_bits(),
             window.scale_factor().clamp(1.0, 4.0).to_bits(),
+            mode as u32,
         )
     }
 
@@ -5435,15 +5916,21 @@ impl IrisApp {
             }
             return;
         }
+        let mode = if reader.presentation {
+            SpreadMode::Single
+        } else {
+            reader.spread
+        };
         let crate::doc::Content::Fixed(fixed) = &reader.doc.content else {
             return;
         };
-        let layout = Self::current_continuous_layout(reader, window);
+        let layout = Self::current_continuous_layout(reader, window, mode);
         if let Some(target_page) = reader.pending_continuous_page {
             let page = target_page.min(fixed.page_count.saturating_sub(1));
-            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window);
+            let spread_index = spread_of_page(page, mode);
+            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window, mode);
             let (pad_y, gap_y) = Self::continuous_spacing(window.scale_factor());
-            let offset = Self::continuous_page_scroll_y(page, page_h, pad_y, gap_y);
+            let offset = Self::continuous_page_scroll_y(spread_index, page_h, pad_y, gap_y);
             reader
                 .scroll
                 .set_offset(point(gpui::px(0.), gpui::px(offset)));
@@ -5459,9 +5946,10 @@ impl IrisApp {
                 gpui::px(0.)
             };
             let page = reader.page.min(fixed.page_count.saturating_sub(1));
-            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window);
+            let spread_index = spread_of_page(page, mode);
+            let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window, mode);
             let (pad_y, gap_y) = Self::continuous_spacing(window.scale_factor());
-            let offset = Self::continuous_page_scroll_y(page, page_h, pad_y, gap_y);
+            let offset = Self::continuous_page_scroll_y(spread_index, page_h, pad_y, gap_y);
             reader.scroll.set_offset(point(x, gpui::px(offset)));
             reader.continuous_layout = Some(layout);
         }
@@ -5476,7 +5964,12 @@ impl IrisApp {
         };
         reader.pending_continuous_page = None;
         reader.presentation_exiting_fullscreen = false;
-        let layout = Self::current_continuous_layout(reader, window);
+        let mode = if reader.presentation {
+            SpreadMode::Single
+        } else {
+            reader.spread
+        };
+        let layout = Self::current_continuous_layout(reader, window, mode);
         reader.continuous_layout = Some(layout);
         let Some(fixed) = (match &reader.doc.content {
             crate::doc::Content::Fixed(fixed) => Some(fixed),
@@ -5484,12 +5977,16 @@ impl IrisApp {
         }) else {
             return;
         };
-        let (_, page_height) = Self::continuous_page_metrics(fixed, reader.zoom, window);
+        let (_, page_height) = Self::continuous_page_metrics(fixed, reader.zoom, window, mode);
         let (pad_y, gap_y) = Self::continuous_spacing(window.scale_factor());
         let step = (page_height + gap_y).max(1.0);
         let offset = (-reader.scroll.offset().y.as_f32() - pad_y).max(0.0);
-        let page = (offset / step).floor() as usize;
-        let page = page.min(fixed.page_count.saturating_sub(1));
+        let rows = spread_count(fixed.page_count, mode);
+        if rows == 0 {
+            return;
+        }
+        let spread_index = ((offset / step).floor() as usize).min(rows - 1);
+        let page = spread_first_page(spread_index, fixed.page_count, mode).unwrap_or(0);
         let changed = reader.page != page;
         if changed {
             reader.page = page;
@@ -5510,16 +6007,23 @@ impl IrisApp {
                 _ => None,
             })
         {
+            let mode = if reader.presentation {
+                SpreadMode::Single
+            } else {
+                reader.spread
+            };
             reader.pending_continuous_page = None;
             reader.presentation_exiting_fullscreen = false;
             if enabled {
-                let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window);
+                let spread_index = spread_of_page(reader.page, mode);
+                let (_, page_h) = Self::continuous_page_metrics(fixed, reader.zoom, window, mode);
                 let (pad_y, gap_y) = Self::continuous_spacing(window.scale_factor());
-                let offset = Self::continuous_page_scroll_y(reader.page, page_h, pad_y, gap_y);
+                let offset = Self::continuous_page_scroll_y(spread_index, page_h, pad_y, gap_y);
                 reader
                     .scroll
                     .set_offset(point(gpui::px(0.), gpui::px(offset)));
-                reader.continuous_layout = Some(Self::current_continuous_layout(reader, window));
+                reader.continuous_layout =
+                    Some(Self::current_continuous_layout(reader, window, mode));
                 self.ensure_page_words(cx);
             } else {
                 reader.continuous_layout = None;
@@ -5538,7 +6042,7 @@ impl IrisApp {
         cx: &mut Context<Self>,
     ) {
         let new_zoom = new_zoom.clamp(MIN_READER_ZOOM, MAX_READER_ZOOM);
-        let Some((book_id, old_zoom, fixed, source, current_page)) =
+        let Some((book_id, old_zoom, fixed, source, current_page, mode)) =
             self.reader.as_ref().map(|reader| {
                 let fixed = match &reader.doc.content {
                     crate::doc::Content::Fixed(fixed) => Some(fixed.clone()),
@@ -5551,7 +6055,15 @@ impl IrisApp {
                         self.book_by_id(reader.book_id)
                             .map(|book| book.path.clone())
                     });
-                (reader.book_id, reader.zoom, fixed, source, reader.page)
+                let mode = self.effective_spread_mode(reader);
+                (
+                    reader.book_id,
+                    reader.zoom,
+                    fixed,
+                    source,
+                    reader.page,
+                    mode,
+                )
             })
         else {
             return;
@@ -5573,6 +6085,7 @@ impl IrisApp {
                 reader.viewport_size,
                 continuous,
                 reader.presentation,
+                mode,
             );
             let (new_w, new_h) = Self::page_render_dimensions(
                 fixed,
@@ -5581,6 +6094,7 @@ impl IrisApp {
                 reader.viewport_size,
                 continuous,
                 reader.presentation,
+                mode,
             );
             if (new_w, new_h) != (old_w, old_h) {
                 let mut retained = VecDeque::with_capacity(self.page_queue.len());
@@ -5665,15 +6179,17 @@ impl IrisApp {
                 let scroll_h = (viewport.height.as_f32() - 110.0 * scale).max(280.0);
                 let viewport_w = viewport.width.as_f32().max(320.0);
                 if continuous {
-                    let (old_w, old_h) = Self::continuous_page_metrics(fixed, old_zoom, window);
-                    let (new_w, new_h) = Self::continuous_page_metrics(fixed, new_zoom, window);
+                    let (old_w, old_h) =
+                        Self::continuous_page_metrics(fixed, old_zoom, window, mode);
+                    let (new_w, new_h) =
+                        Self::continuous_page_metrics(fixed, new_zoom, window, mode);
                     let (pad_y, gap_y) = Self::continuous_spacing(sf);
                     let old_step = (old_h + gap_y).max(1.0);
                     let new_step = (new_h + gap_y).max(1.0);
                     let old_offset = reader.scroll.offset();
                     let old_y = (-old_offset.y.as_f32() - pad_y).max(0.0);
-                    let content_h =
-                        (fixed.page_count as f32 * new_step - gap_y + pad_y * 2.0).max(0.0);
+                    let rows = spread_count(fixed.page_count, mode);
+                    let content_h = (rows as f32 * new_step - gap_y + pad_y * 2.0).max(0.0);
                     let max_y = (content_h - scroll_h).max(0.0);
                     let center_y = old_y + scroll_h * 0.5;
                     let new_y = Self::snap_to_device_pixel(
@@ -5682,10 +6198,30 @@ impl IrisApp {
                     )
                     .clamp(0.0, max_y);
 
-                    let old_frame_w =
-                        Self::snap_centered_frame_dim(viewport_w, old_w + 36.0, old_w, sf);
-                    let new_frame_w =
-                        Self::snap_centered_frame_dim(viewport_w, new_w + 36.0, new_w, sf);
+                    let old_spread_w = spread_width(old_w, mode);
+                    let new_spread_w = spread_width(new_w, mode);
+                    let (old_frame_w, new_frame_w) = if fixed.kind == crate::doc::FixedKind::Slides
+                    {
+                        (
+                            viewport_w.max(old_spread_w + 36.0),
+                            viewport_w.max(new_spread_w + 36.0),
+                        )
+                    } else {
+                        (
+                            Self::snap_centered_frame_dim(
+                                viewport_w,
+                                old_spread_w + 36.0,
+                                old_spread_w,
+                                sf,
+                            ),
+                            Self::snap_centered_frame_dim(
+                                viewport_w,
+                                new_spread_w + 36.0,
+                                new_spread_w,
+                                sf,
+                            ),
+                        )
+                    };
                     let max_x = (new_frame_w - viewport_w).max(0.0);
                     let new_x = if max_x <= 0.0 {
                         0.0
@@ -5706,23 +6242,46 @@ impl IrisApp {
                     reader.pending_continuous_page = None;
                     reader.presentation_exiting_fullscreen = false;
                     reader.continuous_layout =
-                        Some(Self::current_continuous_layout(reader, window));
+                        Some(Self::current_continuous_layout(reader, window, mode));
                 } else {
                     let (scroll_w, scroll_h, old_frame_w, old_frame_h) =
-                        Self::single_page_frame_size(
-                            fixed,
-                            old_zoom,
-                            sf,
-                            viewport,
-                            reader.presentation,
-                        );
-                    let (_, _, new_frame_w, new_frame_h) = Self::single_page_frame_size(
-                        fixed,
-                        new_zoom,
-                        sf,
-                        viewport,
-                        reader.presentation,
-                    );
+                        if fixed.kind == crate::doc::FixedKind::Slides {
+                            Self::slide_page_frame_size(
+                                old_zoom,
+                                sf,
+                                viewport,
+                                reader.presentation,
+                                mode,
+                            )
+                        } else {
+                            Self::page_spread_frame_size(
+                                fixed,
+                                old_zoom,
+                                sf,
+                                viewport,
+                                reader.presentation,
+                                mode,
+                            )
+                        };
+                    let (_, _, new_frame_w, new_frame_h) =
+                        if fixed.kind == crate::doc::FixedKind::Slides {
+                            Self::slide_page_frame_size(
+                                new_zoom,
+                                sf,
+                                viewport,
+                                reader.presentation,
+                                mode,
+                            )
+                        } else {
+                            Self::page_spread_frame_size(
+                                fixed,
+                                new_zoom,
+                                sf,
+                                viewport,
+                                reader.presentation,
+                                mode,
+                            )
+                        };
                     let max_x = (new_frame_w - scroll_w).max(0.0);
                     let max_y = (new_frame_h - scroll_h).max(0.0);
                     let old_offset = reader.page_scroll.offset();
@@ -5891,6 +6450,11 @@ impl IrisApp {
             return false;
         }
         let continuous = self.library.settings.continuous && !reader.presentation;
+        let mode = if reader.presentation {
+            SpreadMode::Single
+        } else {
+            reader.spread
+        };
         if let Some(h_delta) = horizontal_wheel_delta(event.modifiers.shift, dx, delta) {
             let handle = if continuous {
                 &reader.scroll
@@ -5924,11 +6488,7 @@ impl IrisApp {
             let forward = reader.wheel_accum < 0.0;
             reader.wheel_accum = 0.0;
             let count = fixed_page_count(&reader.doc);
-            let target = if forward {
-                (reader.page + 1).min(count.saturating_sub(1))
-            } else {
-                reader.page.saturating_sub(1)
-            };
+            let target = spread_step_page(reader.page, count, mode, forward);
             if target != reader.page {
                 self.jump_to_page(target, cx);
             } else {
@@ -6171,67 +6731,50 @@ impl IrisApp {
             }
         }
 
+        let fixed_navigation = self.reader.as_ref().and_then(|reader| {
+            if !matches!(reader.doc.content, crate::doc::Content::Fixed(_)) {
+                return None;
+            }
+            let count = fixed_page_count(&reader.doc);
+            if count == 0 {
+                return None;
+            }
+            let mode = if reader.presentation {
+                SpreadMode::Single
+            } else {
+                reader.spread
+            };
+            let current = reader.page.min(count - 1);
+            let target = match key {
+                "pagedown" | "right" => Some(spread_step_page(current, count, mode, true)),
+                "space" | " " => Some(spread_step_page(current, count, mode, !mods.shift)),
+                "down" | "enter" if reader.presentation => {
+                    Some(spread_step_page(current, count, mode, true))
+                }
+                "pageup" | "left" => Some(spread_step_page(current, count, mode, false)),
+                "up" | "backspace" if reader.presentation => {
+                    Some(spread_step_page(current, count, mode, false))
+                }
+                "home" => Some(0),
+                "end" => Some(count.saturating_sub(1)),
+                _ => None,
+            }?;
+            (target != current).then_some(target)
+        });
+        if let Some(target) = fixed_navigation {
+            self.jump_to_page(target, cx);
+            return;
+        }
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| matches!(reader.doc.content, crate::doc::Content::Fixed(_)))
+        {
+            return;
+        }
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-
-        if matches!(reader.doc.content, crate::doc::Content::Fixed(_)) {
-            let count = fixed_page_count(&reader.doc);
-            let old_page = reader.page;
-            match key {
-                "pagedown" | "right" => {
-                    if reader.page + 1 < count {
-                        reader.page += 1;
-                    }
-                }
-                "space" | " " => {
-                    if mods.shift {
-                        if reader.page > 0 {
-                            reader.page -= 1;
-                        }
-                    } else if reader.page + 1 < count {
-                        reader.page += 1;
-                    }
-                }
-                "down" | "enter" if reader.presentation => {
-                    if reader.page + 1 < count {
-                        reader.page += 1;
-                    }
-                }
-                "pageup" | "left" => {
-                    if reader.page > 0 {
-                        reader.page -= 1;
-                    }
-                }
-                "up" | "backspace" if reader.presentation => {
-                    if reader.page > 0 {
-                        reader.page -= 1;
-                    }
-                }
-                "home" => {
-                    reader.page = 0;
-                }
-                "end" => {
-                    reader.page = count.saturating_sub(1);
-                }
-                _ => {}
-            }
-            let new_page = reader.page;
-            if new_page != old_page {
-                reader.image_error = None;
-                reader.page_selection = None;
-                reader.page_selecting = false;
-                reader.page_drag_start = None;
-                reader.page_dragged = false;
-                reader.flow_selection = FlowSelection::default();
-                self.ensure_page_image(cx);
-                self.ensure_page_words(cx);
-                self.sync_progress();
-                self.schedule_center_page(cx);
-                cx.notify();
-            }
-            return;
-        }
 
         if matches!(reader.doc.content, crate::doc::Content::Flow(_)) {
             let step = (window.viewport_size().height.as_f32() * 0.8).max(220.0);
@@ -6567,11 +7110,14 @@ pub(crate) fn selected_flow_range(
     (from < to).then_some(from..to)
 }
 
-pub fn compute_progress(reader: &ReaderState) -> (f32, usize) {
+pub fn compute_progress(reader: &ReaderState, spread: SpreadMode) -> (f32, usize) {
     match &reader.doc.content {
         crate::doc::Content::Fixed(_) => {
             let count = fixed_page_count(&reader.doc).max(1);
-            let progress = ((reader.page + 1) as f32 / count as f32).clamp(0.0, 1.0);
+            let page = reader.page.min(count.saturating_sub(1));
+            let (left, right) = spread_pages(spread_of_page(page, spread), count, spread);
+            let last_visible = right.or(left).unwrap_or(page);
+            let progress = ((last_visible + 1) as f32 / count as f32).clamp(0.0, 1.0);
             (progress, reader.page)
         }
         crate::doc::Content::Sheets(sheets) => {
@@ -6639,7 +7185,7 @@ fn bookmark_label(reader: &ReaderState) -> (String, usize) {
                     format!(
                         "{} {}%",
                         tr("Позиция", "Position"),
-                        (compute_progress(reader).0 * 100.0) as u32
+                        (compute_progress(reader, SpreadMode::Single).0 * 100.0) as u32
                     )
                 });
             (title, section)
@@ -6720,6 +7266,7 @@ impl Render for IrisApp {
             root = root.child(crate::ui::settings::render_settings_modal(
                 self,
                 settings_progress,
+                window,
                 cx,
             ));
         } else if self.book_menu.is_some() {
@@ -6870,14 +7417,46 @@ mod tests {
             pdf_session: None,
         };
         let vp = gpui::size(gpui::px(1200.0), gpui::px(900.0));
-        let (w1, _) = IrisApp::page_render_dimensions(&fixed_pdf, 1.0, 1.0, vp, false, false);
-        let (w2, _) = IrisApp::page_render_dimensions(&fixed_pdf, 1.0, 2.0, vp, false, false);
+        let (w1, _) = IrisApp::page_render_dimensions(
+            &fixed_pdf,
+            1.0,
+            1.0,
+            vp,
+            false,
+            false,
+            SpreadMode::Single,
+        );
+        let (w2, _) = IrisApp::page_render_dimensions(
+            &fixed_pdf,
+            1.0,
+            2.0,
+            vp,
+            false,
+            false,
+            SpreadMode::Single,
+        );
         assert!(
             w2 >= w1,
             "HiDPI scale factor 2.0 must not reduce target px ({w2} >= {w1})"
         );
-        let (w1_zoom, _) = IrisApp::page_render_dimensions(&fixed_pdf, 3.0, 1.0, vp, false, false);
-        let (w2_zoom, _) = IrisApp::page_render_dimensions(&fixed_pdf, 3.0, 2.0, vp, false, false);
+        let (w1_zoom, _) = IrisApp::page_render_dimensions(
+            &fixed_pdf,
+            3.0,
+            1.0,
+            vp,
+            false,
+            false,
+            SpreadMode::Single,
+        );
+        let (w2_zoom, _) = IrisApp::page_render_dimensions(
+            &fixed_pdf,
+            3.0,
+            2.0,
+            vp,
+            false,
+            false,
+            SpreadMode::Single,
+        );
         assert!(
             w2_zoom > w1_zoom,
             "HiDPI scale factor 2.0 must raise zoomed target px ({w2_zoom} > {w1_zoom})"
@@ -6889,9 +7468,16 @@ mod tests {
         for zoom_pct in (50..=200).step_by(25) {
             let zoom = zoom_pct as f32 / 100.0;
             let (_, _, disp_w, disp_h) =
-                IrisApp::single_page_layout(&fixed_pdf, zoom, 1.0, vp_1080, false);
-            let (rw, rh) =
-                IrisApp::page_render_dimensions(&fixed_pdf, zoom, 1.0, vp_1080, false, false);
+                IrisApp::page_layout(&fixed_pdf, zoom, 1.0, vp_1080, false, SpreadMode::Single);
+            let (rw, rh) = IrisApp::page_render_dimensions(
+                &fixed_pdf,
+                zoom,
+                1.0,
+                vp_1080,
+                false,
+                false,
+                SpreadMode::Single,
+            );
             assert_eq!(
                 (rw, rh),
                 (disp_w.round() as u32 * 2, disp_h.round() as u32 * 2),
@@ -6900,19 +7486,33 @@ mod tests {
         }
         // Presentation mode uses full viewport height/width without header/footer/padding.
         let (pres_avail_w, pres_avail_h, _, pres_disp_h) =
-            IrisApp::single_page_layout(&fixed_pdf, 1.0, 1.0, vp_1080, true);
+            IrisApp::page_layout(&fixed_pdf, 1.0, 1.0, vp_1080, true, SpreadMode::Single);
         assert_eq!(pres_avail_w, 1920.0);
         assert_eq!(pres_avail_h, 1080.0);
         assert_eq!(pres_disp_h, 1080.0);
-        let (_, _, pres_frame_w, pres_frame_h) =
-            IrisApp::single_page_frame_size(&fixed_pdf, 1.0, 1.0, vp_1080, true);
+        let (_, _, pres_frame_w, pres_frame_h) = IrisApp::page_spread_frame_size(
+            &fixed_pdf,
+            1.0,
+            1.0,
+            vp_1080,
+            true,
+            SpreadMode::Single,
+        );
         assert!(pres_frame_w <= 1920.0 && pres_frame_h <= 1080.0);
 
         for zoom_pct in (50..=500).step_by(25) {
             let zoom = zoom_pct as f32 / 100.0;
-            let (_, _, disp_w, _) = IrisApp::single_page_layout(&fixed_pdf, zoom, 1.0, vp, false);
-            let (target, _) =
-                IrisApp::page_render_dimensions(&fixed_pdf, zoom, 1.0, vp, false, false);
+            let (_, _, disp_w, _) =
+                IrisApp::page_layout(&fixed_pdf, zoom, 1.0, vp, false, SpreadMode::Single);
+            let (target, _) = IrisApp::page_render_dimensions(
+                &fixed_pdf,
+                zoom,
+                1.0,
+                vp,
+                false,
+                false,
+                SpreadMode::Single,
+            );
             assert!(
                 target >= disp_w.round() as u32,
                 "zoom {zoom_pct}%: target {target} < display {disp_w}"
@@ -6976,8 +7576,10 @@ mod tests {
         };
         let fs_vp = gpui::size(gpui::px(1920.0), gpui::px(1080.0));
         let win_vp = gpui::size(gpui::px(1200.0), gpui::px(760.0));
-        let (_, _, _, fs_h) = IrisApp::single_page_layout(&fixed, 1.0, 1.0, fs_vp, false);
-        let (_, _, _, win_h) = IrisApp::single_page_layout(&fixed, 1.0, 1.0, win_vp, false);
+        let (_, _, _, fs_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, fs_vp, false, SpreadMode::Single);
+        let (_, _, _, win_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, win_vp, false, SpreadMode::Single);
         let (pad_y, gap_y) = IrisApp::continuous_spacing(1.0);
         let page = 12usize;
 
@@ -7245,6 +7847,131 @@ mod tests {
             height_px: 2400,
             clip: None,
         }));
+    }
+
+    #[test]
+    fn spread_pairs_and_navigation_follow_alignment() {
+        assert_eq!(spread_count(0, SpreadMode::EvenOdd), 0);
+        assert_eq!(spread_count(4, SpreadMode::EvenOdd), 3);
+        assert_eq!(spread_pages(0, 4, SpreadMode::EvenOdd), (None, Some(0)));
+        assert_eq!(spread_pages(1, 4, SpreadMode::EvenOdd), (Some(1), Some(2)));
+        assert_eq!(spread_pages(2, 4, SpreadMode::EvenOdd), (Some(3), None));
+        assert_eq!(spread_pages(0, 1, SpreadMode::EvenOdd), (None, Some(0)));
+        assert_eq!(spread_pages(1, 2, SpreadMode::OddEven), (None, None));
+
+        assert_eq!(spread_count(4, SpreadMode::OddEven), 2);
+        assert_eq!(spread_pages(0, 4, SpreadMode::OddEven), (Some(0), Some(1)));
+        assert_eq!(spread_pages(1, 4, SpreadMode::OddEven), (Some(2), Some(3)));
+        assert_eq!(spread_of_page(2, SpreadMode::EvenOdd), 1);
+        assert_eq!(spread_of_page(2, SpreadMode::OddEven), 1);
+
+        assert_eq!(spread_step_page(0, 4, SpreadMode::EvenOdd, true), 1);
+        assert_eq!(spread_step_page(1, 4, SpreadMode::EvenOdd, true), 3);
+        assert_eq!(spread_step_page(2, 4, SpreadMode::EvenOdd, true), 3);
+        assert_eq!(spread_step_page(3, 4, SpreadMode::EvenOdd, true), 3);
+        assert_eq!(spread_step_page(3, 4, SpreadMode::EvenOdd, false), 1);
+        assert_eq!(spread_step_page(0, 4, SpreadMode::EvenOdd, false), 0);
+        assert_eq!(spread_step_page(0, 4, SpreadMode::OddEven, true), 2);
+        assert_eq!(spread_step_page(1, 4, SpreadMode::OddEven, true), 2);
+        assert_eq!(spread_step_page(2, 4, SpreadMode::OddEven, false), 0);
+        assert_eq!(spread_step_page(0, 4, SpreadMode::Single, true), 1);
+        assert_eq!(spread_step_page(0, 4, SpreadMode::Single, false), 0);
+    }
+
+    #[test]
+    fn two_page_layout_halves_page_width_and_fits_spread_in_viewport() {
+        let fixed = crate::doc::FixedDoc {
+            kind: crate::doc::FixedKind::Pdf,
+            page_count: 6,
+            aspect: 1.414,
+            source: None,
+            pdf_session: None,
+            slides: Vec::new(),
+        };
+        let vp = gpui::size(gpui::px(1200.0), gpui::px(1400.0));
+        let (_, _, single_w, single_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, vp, false, SpreadMode::Single);
+        let (_, _, spread_page_w, spread_page_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, vp, false, SpreadMode::EvenOdd);
+        assert!(spread_page_w < single_w);
+        assert!(spread_page_h < single_h);
+        let (_, _, frame_w, frame_h) =
+            IrisApp::page_spread_frame_size(&fixed, 1.0, 1.0, vp, false, SpreadMode::EvenOdd);
+        assert!(frame_w <= vp.width.as_f32());
+        assert!(frame_h <= vp.height.as_f32());
+        assert!(frame_w > spread_page_w);
+    }
+    #[test]
+    fn two_page_renders_physical_pixels_and_uses_spread_cache_limits() {
+        let fixed = crate::doc::FixedDoc {
+            kind: crate::doc::FixedKind::Pdf,
+            page_count: 8,
+            aspect: 1.414,
+            source: None,
+            pdf_session: None,
+            slides: Vec::new(),
+        };
+        let vp = gpui::size(gpui::px(1200.0), gpui::px(900.0));
+        let (_, _, single_w, single_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, vp, false, SpreadMode::Single);
+        let (single_w_px, single_h_px) =
+            IrisApp::page_render_dimensions(&fixed, 1.0, 1.0, vp, false, false, SpreadMode::Single);
+        assert_eq!(
+            (single_w_px, single_h_px),
+            (single_w.round() as u32 * 2, single_h.round() as u32 * 2),
+            "single-page supersampling must stay unchanged"
+        );
+
+        let (_, _, spread_w, spread_h) =
+            IrisApp::page_layout(&fixed, 1.0, 1.0, vp, false, SpreadMode::EvenOdd);
+        let (spread_w_px, spread_h_px) = IrisApp::page_render_dimensions(
+            &fixed,
+            1.0,
+            1.0,
+            vp,
+            false,
+            false,
+            SpreadMode::EvenOdd,
+        );
+        assert_eq!(
+            (spread_w_px, spread_h_px),
+            (spread_w.round() as u32, spread_h.round() as u32),
+            "two-page mode must render at exact physical resolution for fast spread loads"
+        );
+
+        let mut cache = PageCache::new();
+        cache.set_two_page(true);
+        assert_eq!(cache.l1.cap().get(), TWO_PAGE_L1_PAGE_CACHE_CAPACITY);
+        assert_eq!(cache.l1_max_bytes(), TWO_PAGE_L1_PAGE_CACHE_MAX_BYTES);
+        for page in 0..TWO_PAGE_L1_PAGE_CACHE_CAPACITY {
+            let img = crate::doc::pdfium::bgra_bytes_to_render_image(2, 2, vec![255; 16]).unwrap();
+            cache.insert_l1(
+                PageKey {
+                    page,
+                    width_px: 640,
+                    height_px: 905,
+                    clip: None,
+                },
+                img,
+            );
+        }
+        assert_eq!(cache.l1.len(), TWO_PAGE_L1_PAGE_CACHE_CAPACITY);
+        cache.set_two_page(false);
+        assert_eq!(cache.l1.cap().get(), L1_PAGE_CACHE_CAPACITY);
+        assert_eq!(cache.l1.len(), L1_PAGE_CACHE_CAPACITY);
+        assert_eq!(
+            cache.pending_gpu_drops.len(),
+            TWO_PAGE_L1_PAGE_CACHE_CAPACITY - L1_PAGE_CACHE_CAPACITY
+        );
+    }
+
+    #[test]
+    fn prefetch_window_covers_two_page_neighbor_spreads() {
+        assert!(page_within_prefetch_window(4, 0, SpreadMode::EvenOdd));
+        assert!(!page_within_prefetch_window(6, 0, SpreadMode::EvenOdd));
+        assert!(page_within_prefetch_window(5, 1, SpreadMode::OddEven));
+        assert!(page_within_prefetch_window(3, 0, SpreadMode::Single));
+        assert!(!page_within_prefetch_window(4, 0, SpreadMode::Single));
     }
 
     #[test]
