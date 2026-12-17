@@ -20,8 +20,8 @@ use crate::i18n::{current, tr};
 use crate::model::{Format, SortMode, ViewMode, human_size_for, relative_time_for};
 use crate::theme::{MONO, Palette, SERIF, ui_font};
 use crate::ui::{
-    ButtonKind, action_button, avatar, book_cover, divider, format_badge, icon_button, icons,
-    kv_chip, quiet_icon_button, section_title, style,
+    ButtonKind, action_button, avatar, book_cover, brand_mark, divider, format_badge, icon_button,
+    icons, kv_chip, quiet_icon_button, section_title, style,
 };
 
 const SIDEBAR_WIDTH: f32 = 238.0;
@@ -117,18 +117,7 @@ fn render_sidebar(
             .gap(px(10.))
             .px(px(6.))
             .mb(px(18.))
-            .child(
-                div()
-                    .size(px(34.))
-                    .rounded(px(style::RADIUS_CONTROL))
-                    .border(px(style::STROKE_STRONG))
-                    .border_color(palette.border_strong)
-                    .bg(palette.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::ui::icon(icons::BOOK_OPEN, 20.0, palette.on_accent)),
-            )
+            .child(brand_mark(34.0, palette))
             .child(
                 div()
                     .font_family(SERIF)

@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, ImageCache, ImageCacheError,
-    ImageCacheItem, ObjectFit, RenderImage, Resource, SharedString, StyledImage, Window, div, img,
-    linear_color_stop, linear_gradient, relative, rgb, svg, white,
+    Bounds, ClickEvent, Corners, Div, ElementId, Entity, FontWeight, Hsla, ImageCache,
+    ImageCacheError, ImageCacheItem, ObjectFit, Path, PathBuilder, Pixels, Point, RenderImage,
+    Resource, SharedString, StyledImage, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, px as raw_px, relative, rgb, svg, white,
 };
 use lru::LruCache;
 
@@ -192,6 +193,122 @@ impl ImageCache for BoundedImageCache {
 
 pub fn icon(data: &'static [u8], size: f32, tint: Hsla) -> impl IntoElement {
     svg().data(data).size(px(size)).text_color(tint).flex_none()
+}
+
+/// Geometry of `packaging/iris.svg` in its 256×256 viewBox.
+type BrandCurve = (f32, f32, f32, f32, f32, f32);
+const BRAND_PRIMARY_PETALS: [((f32, f32), [BrandCurve; 2]); 3] = [
+    (
+        (128.0, 48.0),
+        [
+            (154.0, 78.0, 156.0, 124.0, 128.0, 156.0),
+            (100.0, 124.0, 102.0, 78.0, 128.0, 48.0),
+        ],
+    ),
+    (
+        (119.0, 162.0),
+        [
+            (102.0, 128.0, 84.0, 98.0, 52.0, 92.0),
+            (54.0, 132.0, 78.0, 160.0, 119.0, 162.0),
+        ],
+    ),
+    (
+        (137.0, 162.0),
+        [
+            (154.0, 128.0, 172.0, 98.0, 204.0, 92.0),
+            (202.0, 132.0, 178.0, 160.0, 137.0, 162.0),
+        ],
+    ),
+];
+const BRAND_SECONDARY_PETALS: [((f32, f32), [BrandCurve; 2]); 2] = [
+    (
+        (123.0, 176.0),
+        [
+            (100.0, 164.0, 68.0, 162.0, 44.0, 172.0),
+            (62.0, 192.0, 94.0, 188.0, 123.0, 202.0),
+        ],
+    ),
+    (
+        (133.0, 176.0),
+        [
+            (156.0, 164.0, 188.0, 162.0, 212.0, 172.0),
+            (194.0, 192.0, 162.0, 188.0, 133.0, 202.0),
+        ],
+    ),
+];
+
+fn brand_point(bounds: Bounds<Pixels>, x: f32, y: f32, scale: f32) -> Point<Pixels> {
+    point(
+        raw_px(bounds.left().as_f32() + x * scale),
+        raw_px(bounds.top().as_f32() + y * scale),
+    )
+}
+
+fn brand_petal(
+    bounds: Bounds<Pixels>,
+    start: (f32, f32),
+    curves: [BrandCurve; 2],
+    scale: f32,
+) -> Option<Path> {
+    let mut path = PathBuilder::fill();
+    path.move_to(brand_point(bounds, start.0, start.1, scale));
+    for (c1x, c1y, c2x, c2y, ex, ey) in curves {
+        path.cubic_bezier_to(
+            brand_point(bounds, ex, ey, scale),
+            brand_point(bounds, c1x, c1y, scale),
+            brand_point(bounds, c2x, c2y, scale),
+        );
+    }
+    path.close();
+    path.build().ok()
+}
+
+/// Theme-aware application mark in the top-left of the library sidebar.
+///
+/// Keeps the iris flower artwork and proportions from `packaging/iris.svg`,
+/// while using the flat accent fill, hard outline and contrast-safe petals
+/// from the active palette.
+pub fn brand_mark(size: f32, palette: &Palette) -> impl IntoElement {
+    let fill_color = palette.accent;
+    let border_color = palette.border_strong;
+    let primary = palette.on_accent;
+    let secondary = palette.on_accent.opacity(0.75);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = bounds.size.width.as_f32() / 256.0;
+            let radius = 58.0 * scale;
+            let stroke = px(style::STROKE_STRONG).as_f32();
+            window
+                .paint_quad(fill(bounds, border_color).corner_radii(Corners::all(raw_px(radius))));
+            let inner_bounds = Bounds::new(
+                point(
+                    raw_px(bounds.left().as_f32() + stroke),
+                    raw_px(bounds.top().as_f32() + stroke),
+                ),
+                gpui::size(
+                    raw_px((bounds.size.width.as_f32() - stroke * 2.0).max(0.0)),
+                    raw_px((bounds.size.height.as_f32() - stroke * 2.0).max(0.0)),
+                ),
+            );
+            window.paint_quad(
+                fill(inner_bounds, fill_color)
+                    .corner_radii(Corners::all(raw_px((radius - stroke).max(0.0)))),
+            );
+            for (start, curves) in BRAND_PRIMARY_PETALS {
+                if let Some(path) = brand_petal(bounds, start, curves, scale) {
+                    window.paint_path(path, primary);
+                }
+            }
+            for (start, curves) in BRAND_SECONDARY_PETALS {
+                if let Some(path) = brand_petal(bounds, start, curves, scale) {
+                    window.paint_path(path, secondary);
+                }
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
 
 pub fn icon_button(
