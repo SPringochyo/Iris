@@ -306,7 +306,7 @@ fn nav_button(
             palette.hover,
         )
     };
-    div()
+    let row = div()
         .id(id)
         .flex()
         .items_center()
@@ -333,7 +333,13 @@ fn nav_button(
                 .font_family(MONO)
                 .text_color(if active { fg } else { palette.muted })
                 .child(count.to_string()),
-        )
+        );
+    if active {
+        row.border(px(style::STROKE_STRONG))
+            .border_color(palette.border_strong)
+    } else {
+        row
+    }
 }
 
 fn sidebar_folder_button(
@@ -354,7 +360,7 @@ fn sidebar_folder_button(
             palette.hover,
         )
     };
-    div()
+    let row = div()
         .id(("nav-folder", ix))
         .flex()
         .items_center()
@@ -406,7 +412,13 @@ fn sidebar_folder_button(
                     10.0,
                     if active { fg } else { palette.muted },
                 )),
-        )
+        );
+    if active {
+        row.border(px(style::STROKE_STRONG))
+            .border_color(palette.border_strong)
+    } else {
+        row
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
