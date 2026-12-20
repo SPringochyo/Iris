@@ -4,10 +4,12 @@
 //! rendered pages are persisted as PNGs in the shared page cache.
 
 use super::{
-    Content, Document, FixedDoc, FixedKind, LinkTarget, PageLink, PageRect, PageWord, TocItem,
+    Content, Document, FixedDoc, FixedKind, LinkTarget, PageLink, PageMetrics, PageRect, PageWord,
+    TocItem,
 };
 use crate::model::{Format, data_root, stable_id};
 use djvu_rs::Document as DjvuHandle;
+use djvu_rs::djvu_render::Resampling;
 use djvu_rs::text::{TextZone, TextZoneKind};
 use gpui::RenderImage;
 use std::fs;
@@ -63,24 +65,29 @@ pub fn load(path: &Path) -> Result<Document, String> {
         title = metadata.title.filter(|title| !title.trim().is_empty());
         author = metadata.author.filter(|author| !author.trim().is_empty());
     }
-    let aspect = doc
-        .page(0)
-        .map(|page| {
-            let width = page.display_width().max(1) as f32;
-            let height = page.display_height().max(1) as f32;
-            height / width
-        })
-        .unwrap_or(1.414);
-
+    let mut page_metrics = Vec::with_capacity(page_count);
     let mut search_text = Vec::with_capacity(page_count);
     for index in 0..page_count {
-        let text = doc
-            .page(index)
-            .ok()
-            .and_then(|page| page.text().ok().flatten())
-            .unwrap_or_default();
+        let (metric, text) = match doc.page(index) {
+            Ok(page) => {
+                let width = page.display_width().max(1) as f32;
+                let height = page.display_height().max(1) as f32;
+                let text = page.text().ok().flatten().unwrap_or_default();
+                (
+                    PageMetrics {
+                        width_pt: width,
+                        height_pt: height,
+                        rotation: 0,
+                    },
+                    text,
+                )
+            }
+            Err(_) => (PageMetrics::uniform(1.414), String::new()),
+        };
+        page_metrics.push(metric);
         search_text.push(text);
     }
+    let aspect = dominant_aspect(&page_metrics);
 
     let mut toc = Vec::new();
     if let Ok(bookmarks) = doc.bookmarks() {
@@ -99,7 +106,7 @@ pub fn load(path: &Path) -> Result<Document, String> {
             kind: FixedKind::Djvu,
             page_count,
             aspect,
-            page_metrics: Vec::new(),
+            page_metrics,
             slides: Vec::new(),
             source: None,
             pdf_session: None,
@@ -107,6 +114,19 @@ pub fn load(path: &Path) -> Result<Document, String> {
         toc,
         search_text,
     })
+}
+
+fn dominant_aspect(metrics: &[PageMetrics]) -> f32 {
+    let mut aspects: Vec<f32> = metrics
+        .iter()
+        .map(PageMetrics::aspect)
+        .filter(|a| a.is_finite() && *a > 0.05 && *a < 20.0)
+        .collect();
+    if aspects.is_empty() {
+        return 1.414;
+    }
+    aspects.sort_by(|a, b| a.total_cmp(b));
+    aspects[aspects.len() / 2]
 }
 
 fn first_bookmark_descendant_page(bookmark: &djvu_rs::DjVuBookmark) -> Option<usize> {
@@ -414,6 +434,79 @@ pub fn cover_cache_path(path: &Path) -> PathBuf {
         .join(format!("djvu-{:016x}.png", stable_id(path)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderPlan {
+    width: u32,
+    height: u32,
+    use_lanczos3: bool,
+}
+
+/// Plans DjVu rasterization dimensions and resampling strategy.
+///
+/// `djvu-rs`'s default bilinear compositor uses 4-bit fractional stepping
+/// (`FRACBITS = 4`), which truncates the step and crops right/bottom edges
+/// while causing sawtooth scale jumps during zoom, and switches to a 4×4
+/// binary `sub4_mask` at low scales (jagged draft-like text in two-page mode).
+///
+/// Using exact 1:1 native dimensions when `target_width >= page_width` avoids
+/// both defects and skips pointless CPU upscaling; downscales and oversized
+/// clamps use `Resampling::Lanczos3`, which composites at 1:1 native and
+/// resamples cleanly in floating point.
+fn render_plan(
+    target_width: u32,
+    page_width: u32,
+    page_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> RenderPlan {
+    let page_w = page_width.max(1);
+    let page_h = page_height.max(1);
+    let max_w = max_width.max(1);
+    let max_h = max_height.max(1);
+    let fits_native = page_w <= max_w && page_h <= max_h;
+    if target_width >= page_w && fits_native {
+        return RenderPlan {
+            width: page_w,
+            height: page_h,
+            use_lanczos3: false,
+        };
+    }
+    let desired_w = if fits_native {
+        target_width.min(page_w)
+    } else {
+        target_width.min(max_w)
+    }
+    .max(1);
+    let mut render_width = desired_w;
+    let mut render_height =
+        ((render_width as f32 * page_h as f32 / page_w as f32).round() as u32).max(1);
+    if render_height > max_h {
+        render_height = max_h;
+        render_width =
+            ((render_height as f32 * page_w as f32 / page_h as f32).round() as u32).max(1);
+    }
+    let is_native = render_width == page_w && render_height == page_h;
+    RenderPlan {
+        width: render_width,
+        height: render_height,
+        use_lanczos3: !is_native,
+    }
+}
+
+fn render_page_pixmap(
+    page_ref: &djvu_rs::Page<'_>,
+    plan: RenderPlan,
+    context: &str,
+) -> Result<djvu_rs::Pixmap, String> {
+    let mut opts = page_ref.options_for_size(plan.width, plan.height);
+    if plan.use_lanczos3 {
+        opts = opts.with_resampling(Resampling::Lanczos3);
+    }
+    page_ref
+        .render_with(&opts)
+        .map_err(|err| format!("{context}: {err}"))
+}
+
 /// Renders a DjVu page directly into a GPUI `RenderImage` in memory without PNG round-trips.
 pub fn render_page_image(
     path: &Path,
@@ -425,18 +518,14 @@ pub fn render_page_image(
     let page_ref = doc
         .page(page)
         .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
-    let page_width = page_ref.display_width().max(1) as f32;
-    let page_height = page_ref.display_height().max(1) as f32;
-    let mut render_width = width;
-    let mut render_height =
-        ((render_width as f32 * page_height / page_width).round() as u32).max(1);
-    if render_height > MAX_TEXTURE_DIM {
-        render_height = MAX_TEXTURE_DIM;
-        render_width = ((render_height as f32 * page_width / page_height).round() as u32).max(1);
-    }
-    let pixmap = page_ref
-        .render_to_size(render_width, render_height)
-        .map_err(|err| format!("Не удалось отрисовать страницу DjVu: {err}"))?;
+    let plan = render_plan(
+        width,
+        page_ref.display_width(),
+        page_ref.display_height(),
+        MAX_RENDER_WIDTH,
+        MAX_TEXTURE_DIM,
+    );
+    let pixmap = render_page_pixmap(&page_ref, plan, "Не удалось отрисовать страницу DjVu")?;
     super::pdfium::rgba_in_place_to_render_image(pixmap.width, pixmap.height, pixmap.data)
 }
 
@@ -454,17 +543,8 @@ pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
     let page = doc
         .page(0)
         .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
-    let page_width = page.display_width().max(1) as f32;
-    let page_height = page.display_height().max(1) as f32;
-    let mut width = 320u32;
-    let mut height = ((width as f32 * page_height / page_width).round() as u32).max(1);
-    if height > super::pdf::COVER_MAX_DIM {
-        height = super::pdf::COVER_MAX_DIM;
-        width = ((height as f32 * page_width / page_height).round() as u32).max(1);
-    }
-    let pixmap = page
-        .render_to_size(width, height)
-        .map_err(|err| format!("Не удалось отрисовать обложку DjVu: {err}"))?;
+    let plan = render_plan(320, page.display_width(), page.display_height(), 320, super::pdf::COVER_MAX_DIM);
+    let pixmap = render_page_pixmap(&page, plan, "Не удалось отрисовать обложку DjVu")?;
     let tmp = out.with_extension(format!("{}.tmp", super::temp_suffix()));
     let result = (|| -> Result<(), String> {
         image::save_buffer_with_format(
@@ -491,6 +571,77 @@ pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use djvu_rs::annotation::{Rect, Shape};
+
+    #[test]
+    fn dominant_aspect_prefers_body_pages_over_outlier_cover() {
+        let metrics = vec![
+            PageMetrics {
+                width_pt: 1200.0,
+                height_pt: 1200.0,
+                rotation: 0,
+            },
+            PageMetrics {
+                width_pt: 1000.0,
+                height_pt: 1450.0,
+                rotation: 0,
+            },
+            PageMetrics {
+                width_pt: 1000.0,
+                height_pt: 1450.0,
+                rotation: 0,
+            },
+        ];
+        assert!((dominant_aspect(&metrics) - 1.45).abs() < 1e-4);
+        assert!((dominant_aspect(&[]) - 1.414).abs() < 1e-4);
+    }
+
+    #[test]
+    fn render_plan_uses_lanczos3_on_downscale_and_native_at_or_above_1x() {
+        let down = render_plan(735, 1708, 2597, MAX_RENDER_WIDTH, MAX_TEXTURE_DIM);
+        assert_eq!(
+            down,
+            RenderPlan {
+                width: 735,
+                height: 1118,
+                use_lanczos3: true,
+            }
+        );
+
+        let exact = render_plan(1708, 1708, 2597, MAX_RENDER_WIDTH, MAX_TEXTURE_DIM);
+        assert_eq!(
+            exact,
+            RenderPlan {
+                width: 1708,
+                height: 2597,
+                use_lanczos3: false,
+            }
+        );
+
+        let upscale = render_plan(2500, 1708, 2597, MAX_RENDER_WIDTH, MAX_TEXTURE_DIM);
+        assert_eq!(
+            upscale,
+            RenderPlan {
+                width: 1708,
+                height: 2597,
+                use_lanczos3: false,
+            }
+        );
+
+        let oversized = render_plan(4096, 5000, 7500, MAX_RENDER_WIDTH, MAX_TEXTURE_DIM);
+        assert_eq!(
+            oversized,
+            RenderPlan {
+                width: 4096,
+                height: 6144,
+                use_lanczos3: true,
+            }
+        );
+
+        let cover = render_plan(320, 1960, 2821, 320, super::super::pdf::COVER_MAX_DIM);
+        assert!(cover.use_lanczos3);
+        assert!(cover.width <= 320);
+        assert!(cover.height <= super::super::pdf::COVER_MAX_DIM);
+    }
 
     #[test]
     fn link_rect_normalizes_bbox_and_rotation() {

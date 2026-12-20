@@ -5627,6 +5627,9 @@ impl IrisApp {
             self.update_pdf_viewport(cx);
             return;
         }
+        let is_djvu = self.reader.as_ref().is_some_and(|r| {
+            fixed_kind(&r.doc) == Some(crate::doc::FixedKind::Djvu)
+        });
         let continuous = self.is_continuous();
         let current = current_page.min(count.saturating_sub(1));
         let spread = spread_of_page(current, mode);
@@ -5722,7 +5725,10 @@ impl IrisApp {
                     height_px: thumb_h,
                     clip: None,
                 };
-                if !reader.page_cache.l1.contains(&key)
+                // With Lanczos3, DjVu thumbnails decode at full native resolution and cost
+                // nearly as much as sharp pages, so render visible DjVu pages sharp directly.
+                if !is_djvu
+                    && !reader.page_cache.l1.contains(&key)
                     && !reader.page_cache.l2_thumbs.contains(&page)
                     && let Some(job) = self.make_page_job(reader, generation, thumb_key, true)
                 {
@@ -5787,7 +5793,9 @@ impl IrisApp {
                     height_px: thumb_h,
                     clip: None,
                 };
-                if !reader.page_cache.l2_thumbs.contains(&n_page)
+                let skip_djvu_thumb = is_djvu && idx < max_l1_neighbors;
+                if !skip_djvu_thumb
+                    && !reader.page_cache.l2_thumbs.contains(&n_page)
                     && let Some(job) = self.make_page_job(reader, generation, n_thumb, true)
                 {
                     back_jobs.push(job);
@@ -6517,6 +6525,51 @@ impl IrisApp {
         cx.notify();
     }
 
+    pub(crate) fn continuous_zoom_scroll_y(
+        old_scroll_y: f32,
+        scroll_h: f32,
+        pad_y: f32,
+        old_step: f32,
+        new_step: f32,
+        max_y: f32,
+        scale_factor: f32,
+    ) -> f32 {
+        if max_y <= 0.0 {
+            return 0.0;
+        }
+        let old_y = old_scroll_y.max(0.0);
+        let center_y = (old_y + scroll_h * 0.5 - pad_y).max(0.0);
+        Self::snap_to_device_pixel(
+            pad_y + center_y * (new_step / old_step.max(1.0)) - scroll_h * 0.5,
+            scale_factor,
+        )
+        .clamp(0.0, max_y)
+    }
+
+    pub(crate) fn zoom_scroll_axis(
+        old_offset: f32,
+        scroll_dim: f32,
+        old_frame_dim: f32,
+        new_frame_dim: f32,
+        scale_factor: f32,
+    ) -> f32 {
+        let max_new = (new_frame_dim - scroll_dim).max(0.0);
+        if max_new <= 0.0 {
+            return 0.0;
+        }
+        let old_max = (old_frame_dim - scroll_dim).max(0.0);
+        if old_max <= 0.5 {
+            return Self::snap_to_device_pixel(max_new * 0.5, scale_factor).clamp(0.0, max_new);
+        }
+        let old_pos = old_offset.clamp(0.0, old_max);
+        let center = old_pos + scroll_dim * 0.5;
+        Self::snap_to_device_pixel(
+            center * (new_frame_dim / old_frame_dim.max(1.0)) - scroll_dim * 0.5,
+            scale_factor,
+        )
+        .clamp(0.0, max_new)
+    }
+
     pub(crate) fn set_reader_zoom(
         &mut self,
         new_zoom: f32,
@@ -6595,6 +6648,7 @@ impl IrisApp {
         }
 
         let continuous = self.is_continuous();
+        let mut continuous_page_changed = false;
         if let Some(reader) = self.reader.as_mut() {
             reader.zoom = new_zoom;
             reader.image_error = None;
@@ -6669,16 +6723,18 @@ impl IrisApp {
                     let old_step = (old_h + gap_y).max(1.0);
                     let new_step = (new_h + gap_y).max(1.0);
                     let old_offset = reader.scroll.offset();
-                    let old_y = (-old_offset.y.as_f32() - pad_y).max(0.0);
                     let rows = spread_count(fixed.page_count, mode);
                     let content_h = (rows as f32 * new_step - gap_y + pad_y * 2.0).max(0.0);
                     let max_y = (content_h - scroll_h).max(0.0);
-                    let center_y = old_y + scroll_h * 0.5;
-                    let new_y = Self::snap_to_device_pixel(
-                        center_y * (new_step / old_step) - scroll_h * 0.5,
+                    let new_y = Self::continuous_zoom_scroll_y(
+                        -old_offset.y.as_f32(),
+                        scroll_h,
+                        pad_y,
+                        old_step,
+                        new_step,
+                        max_y,
                         sf,
-                    )
-                    .clamp(0.0, max_y);
+                    );
 
                     let old_spread_w = spread_width(old_w, mode);
                     let new_spread_w = spread_width(new_w, mode);
@@ -6704,23 +6760,27 @@ impl IrisApp {
                             ),
                         )
                     };
-                    let max_x = (new_frame_w - viewport_w).max(0.0);
-                    let new_x = if max_x <= 0.0 {
-                        0.0
-                    } else if old_frame_w <= viewport_w + 0.5 {
-                        Self::snap_to_device_pixel(max_x * 0.5, sf).clamp(0.0, max_x)
-                    } else {
-                        let old_x = (-old_offset.x.as_f32()).max(0.0);
-                        let center_x = old_x + viewport_w * 0.5;
-                        Self::snap_to_device_pixel(
-                            center_x * (new_frame_w / old_frame_w) - viewport_w * 0.5,
-                            sf,
-                        )
-                        .clamp(0.0, max_x)
-                    };
+                    let new_x = Self::zoom_scroll_axis(
+                        -old_offset.x.as_f32(),
+                        viewport_w,
+                        old_frame_w,
+                        new_frame_w,
+                        sf,
+                    );
                     reader
                         .scroll
                         .set_offset(point(gpui::px(-new_x), gpui::px(-new_y)));
+                    if rows > 0 {
+                        let spread_index =
+                            (((new_y - pad_y).max(0.0) / new_step).floor() as usize).min(rows - 1);
+                        let new_page =
+                            spread_first_page(spread_index, fixed.page_count, mode).unwrap_or(0);
+                        if reader.page != new_page {
+                            reader.page = new_page;
+                            reader.toc_hint = None;
+                            continuous_page_changed = true;
+                        }
+                    }
                     reader.pending_continuous_page = None;
                     reader.presentation_exiting_fullscreen = false;
                     reader.continuous_layout =
@@ -6764,41 +6824,29 @@ impl IrisApp {
                                 mode,
                             )
                         };
-                    let max_x = (new_frame_w - scroll_w).max(0.0);
-                    let max_y = (new_frame_h - scroll_h).max(0.0);
                     let old_offset = reader.page_scroll.offset();
-                    let old_max = reader.page_scroll.max_offset();
-                    let new_x = if max_x <= 0.0 {
-                        0.0
-                    } else if old_max.x <= gpui::px(0.5) {
-                        Self::snap_to_device_pixel(max_x * 0.5, sf).clamp(0.0, max_x)
-                    } else {
-                        let old_x = (-old_offset.x.as_f32()).max(0.0);
-                        let center_x = old_x + scroll_w * 0.5;
-                        Self::snap_to_device_pixel(
-                            center_x * (new_frame_w / old_frame_w) - scroll_w * 0.5,
-                            sf,
-                        )
-                        .clamp(0.0, max_x)
-                    };
-                    let new_y = if max_y <= 0.0 {
-                        0.0
-                    } else if old_max.y <= gpui::px(0.5) {
-                        Self::snap_to_device_pixel(max_y * 0.5, sf).clamp(0.0, max_y)
-                    } else {
-                        let old_y = (-old_offset.y.as_f32()).max(0.0);
-                        let center_y = old_y + scroll_h * 0.5;
-                        Self::snap_to_device_pixel(
-                            center_y * (new_frame_h / old_frame_h) - scroll_h * 0.5,
-                            sf,
-                        )
-                        .clamp(0.0, max_y)
-                    };
+                    let new_x = Self::zoom_scroll_axis(
+                        -old_offset.x.as_f32(),
+                        scroll_w,
+                        old_frame_w,
+                        new_frame_w,
+                        sf,
+                    );
+                    let new_y = Self::zoom_scroll_axis(
+                        -old_offset.y.as_f32(),
+                        scroll_h,
+                        old_frame_h,
+                        new_frame_h,
+                        sf,
+                    );
                     reader
                         .page_scroll
                         .set_offset(point(gpui::px(-new_x), gpui::px(-new_y)));
                 }
             }
+        }
+        if continuous_page_changed {
+            self.sync_progress();
         }
         self.ensure_page_image(cx);
         cx.notify();
@@ -8057,6 +8105,47 @@ mod tests {
 
         cache.clear_all();
         assert_eq!(cache.pending_gpu_drops.len(), L1_PAGE_CACHE_CAPACITY + 4);
+    }
+
+    #[test]
+    fn continuous_zoom_preserves_pad_y_and_anchor_center() {
+        let pad_y = 18.0;
+        let scroll_h = 900.0;
+        let old_step = 1000.0;
+        // Identity zoom at page 0 (offset == pad_y) must not jump upward by pad_y.
+        let y_top =
+            IrisApp::continuous_zoom_scroll_y(pad_y, scroll_h, pad_y, old_step, old_step, 5000.0, 1.0);
+        assert!((y_top - pad_y).abs() < 0.01, "expected {pad_y}, got {y_top}");
+
+        // Zooming 2x while centered in page 5 must keep the same page-space center.
+        let old_y = pad_y + 5.0 * old_step;
+        let new_step = 2000.0;
+        let new_y =
+            IrisApp::continuous_zoom_scroll_y(old_y, scroll_h, pad_y, old_step, new_step, 20000.0, 1.0);
+        let old_center = old_y + scroll_h * 0.5 - pad_y;
+        let new_center = new_y + scroll_h * 0.5 - pad_y;
+        assert!(
+            (new_center - old_center * (new_step / old_step)).abs() <= 1.0,
+            "center drifted: old={old_center} new={new_center}"
+        );
+    }
+
+    #[test]
+    fn zoom_scroll_axis_uses_computed_old_frame_not_stale_max_offset() {
+        // Simulates zooming in rapidly from 1.1x -> 1.3x anchored near the bottom.
+        let scroll_dim = 800.0;
+        let old_frame = 1000.0;
+        let new_frame = 1400.0;
+        let old_offset = 180.0; // near bottom of 1000px frame (max=200)
+        let new_offset = IrisApp::zoom_scroll_axis(old_offset, scroll_dim, old_frame, new_frame, 1.0);
+        let expected_center = (old_offset + scroll_dim * 0.5) * (new_frame / old_frame);
+        assert!(
+            ((new_offset + scroll_dim * 0.5) - expected_center).abs() <= 1.0,
+            "expected anchored offset near bottom, got {new_offset}"
+        );
+        // Transitioning from fitting inside viewport (old_frame <= scroll_dim) centers the frame.
+        let centered = IrisApp::zoom_scroll_axis(0.0, scroll_dim, scroll_dim, new_frame, 1.0);
+        assert!((centered - (new_frame - scroll_dim) * 0.5).abs() <= 1.0);
     }
 
     #[test]

@@ -1680,6 +1680,7 @@ fn render_fixed_continuous(
     let visible_bounds: PageBoundsList = Rc::new(RefCell::new(Vec::new()));
     let mut pages = div()
         .w(px(frame_w))
+        .flex_none()
         .py(px(pad_y))
         .flex()
         .flex_col()
@@ -1688,7 +1689,7 @@ fn render_fixed_continuous(
     let step = page_h + gap_y;
     let top = continuous_spacer_before(window_start, step, gap_y);
     if top > 0.0 {
-        pages = pages.child(div().h(px(top)));
+        pages = pages.child(div().flex_none().h(px(top)));
     }
     for row_index in window_start..window_end {
         let (left, right) = spread_pages(row_index, page_count, spread_mode);
@@ -1754,7 +1755,7 @@ fn render_fixed_continuous(
     }
     let bottom = continuous_spacer_after(rows, window_end, step, gap_y);
     if bottom > 0.0 {
-        pages = pages.child(div().h(px(bottom)));
+        pages = pages.child(div().flex_none().h(px(bottom)));
     }
     div()
         .id("fixed-scroll")
@@ -1850,6 +1851,7 @@ fn render_page_image(
     let mut row = div()
         .w(px(spread_w))
         .h(px(display_h))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -1934,6 +1936,7 @@ fn render_page_image(
             div()
                 .w(px(frame_w))
                 .h(px(frame_h))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
