@@ -233,7 +233,11 @@ mod inner {
     pub fn log_snapshot(tag: &str) {
         let s = snapshot();
         let prev_hwm = LOGGED_HWM_KB.fetch_max(s.vm_hwm_kb, Ordering::Relaxed);
-        let peak_mark = if s.vm_hwm_kb > prev_hwm { " *PEAK*" } else { "" };
+        let peak_mark = if s.vm_hwm_kb > prev_hwm {
+            " *PEAK*"
+        } else {
+            ""
+        };
         eprintln!(
             "[iris-mem:{tag}] RSS={:.1}MiB HWM={:.1}MiB{peak_mark} (anon={:.1} file={:.1} thr={}) sharp={:.2}MiB({}) previews={:.2}MiB drops={:.2}MiB({}) words={} engine={} cancelled={} last_prev={:.1}ms last_page={:.1}ms reopens={} last_buf=p{}:{}x{}({}):{:.2}MiB",
             s.vm_rss_mb(),

@@ -543,7 +543,13 @@ pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
     let page = doc
         .page(0)
         .map_err(|err| format!("Ошибка страницы DjVu: {err}"))?;
-    let plan = render_plan(320, page.display_width(), page.display_height(), 320, super::pdf::COVER_MAX_DIM);
+    let plan = render_plan(
+        320,
+        page.display_width(),
+        page.display_height(),
+        320,
+        super::pdf::COVER_MAX_DIM,
+    );
     let pixmap = render_page_pixmap(&page, plan, "Не удалось отрисовать обложку DjVu")?;
     let tmp = out.with_extension(format!("{}.tmp", super::temp_suffix()));
     let result = (|| -> Result<(), String> {

@@ -654,16 +654,11 @@ fn render_scaled_to(path: &Path, page: usize, max_dim: u32, out: &Path) -> Resul
 fn render_page_png_bytes(path: &Path, page: usize, dpi: u32) -> Result<Vec<u8>, String> {
     let run_pdftoppm = |extra_args: &[&str], val: &str| -> Result<Vec<u8>, String> {
         let mut cmd = Command::new("pdftoppm");
-        cmd.args([
-            "-f",
-            &(page + 1).to_string(),
-            "-l",
-            &(page + 1).to_string(),
-        ])
-        .args(extra_args)
-        .args([val, "-png", "-singlefile"])
-        .arg(path)
-        .env("LC_ALL", "C");
+        cmd.args(["-f", &(page + 1).to_string(), "-l", &(page + 1).to_string()])
+            .args(extra_args)
+            .args([val, "-png", "-singlefile"])
+            .arg(path)
+            .env("LC_ALL", "C");
         let output = run_command_output(cmd)
             .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
         if !output.status.success() {
@@ -677,11 +672,9 @@ fn render_page_png_bytes(path: &Path, page: usize, dpi: u32) -> Result<Vec<u8>, 
     };
 
     let png_bytes = run_pdftoppm(&["-r"], &dpi.to_string())?;
-    let dims = image::ImageReader::with_format(
-        std::io::Cursor::new(&png_bytes),
-        image::ImageFormat::Png,
-    )
-    .into_dimensions();
+    let dims =
+        image::ImageReader::with_format(std::io::Cursor::new(&png_bytes), image::ImageFormat::Png)
+            .into_dimensions();
     if let Ok((width, height)) = dims
         && (width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM)
     {

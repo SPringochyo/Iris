@@ -855,12 +855,7 @@ impl PdfSession {
             }
             unsafe {
                 (api.bitmap_fill_rect)(bitmap, 0, 0, tile_w, tile_h, 0xFFFF_FFFF);
-                if let (
-                    Some(cancel_flag),
-                    Some(start_fn),
-                    Some(cont_fn),
-                    Some(close_fn),
-                ) = (
+                if let (Some(cancel_flag), Some(start_fn), Some(cont_fn), Some(close_fn)) = (
                     cancel,
                     api.render_page_bitmap_start,
                     api.render_page_continue,
@@ -869,18 +864,12 @@ impl PdfSession {
                     let mut pause = IfSdkPause {
                         version: 1,
                         need_to_pause_now: Some(pdfium_need_to_pause_now),
-                        user: (cancel_flag as *const AtomicBool).cast_mut().cast::<c_void>(),
+                        user: (cancel_flag as *const AtomicBool)
+                            .cast_mut()
+                            .cast::<c_void>(),
                     };
                     let mut status = start_fn(
-                        bitmap,
-                        page,
-                        -left,
-                        -top,
-                        full_w,
-                        full_h,
-                        0,
-                        flags,
-                        &mut pause,
+                        bitmap, page, -left, -top, full_w, full_h, 0, flags, &mut pause,
                     );
                     while status == FPDF_RENDER_TOBECONTINUED {
                         if cancel_flag.load(Ordering::Relaxed) {
@@ -894,16 +883,7 @@ impl PdfSession {
                     }
                     close_fn(page);
                 } else {
-                    (api.render_page_bitmap)(
-                        bitmap,
-                        page,
-                        -left,
-                        -top,
-                        full_w,
-                        full_h,
-                        0,
-                        flags,
-                    );
+                    (api.render_page_bitmap)(bitmap, page, -left, -top, full_w, full_h, 0, flags);
                 }
                 (api.bitmap_destroy)(bitmap);
                 (api.close_page)(page);
@@ -1759,7 +1739,9 @@ mod tests {
         assert!((session.page_metrics()[0].width_pt - 200.0).abs() < 0.5);
         assert!((session.page_metrics()[0].height_pt - 200.0).abs() < 0.5);
         let cancel = AtomicBool::new(true);
-        let res = session.render_region_cancellable(0, 256, 256, None, false, Some(&cancel)).unwrap();
+        let res = session
+            .render_region_cancellable(0, 256, 256, None, false, Some(&cancel))
+            .unwrap();
         assert!(res.is_none());
         assert_eq!(PdfSession::active_pages(), 0);
         let _ = std::fs::remove_dir_all(&dir);

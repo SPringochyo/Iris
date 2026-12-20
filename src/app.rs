@@ -1687,6 +1687,8 @@ pub struct IrisApp {
     pub(crate) reader: Option<ReaderState>,
     pub(crate) loading_book: Option<u64>,
     pub(crate) reader_panel: ReaderPanel,
+    pub(crate) reader_panel_display: ReaderPanel,
+    pub(crate) reader_panel_anim: ModalSpring,
     pub(crate) book_menu: Option<u64>,
     pub(crate) hovered_book: Option<u64>,
     pub(crate) settings_open: bool,
@@ -1805,6 +1807,8 @@ impl IrisApp {
             reader: None,
             loading_book: None,
             reader_panel: ReaderPanel::None,
+            reader_panel_display: ReaderPanel::None,
+            reader_panel_anim: ModalSpring::with_config(crate::ui::style::SIDEBAR_SPRING),
             book_menu: None,
             hovered_book: None,
             settings_open: false,
@@ -2790,6 +2794,8 @@ impl IrisApp {
                     reader.pending_continuous_page = Some(reader.page);
                 }
                 self.reader_panel = ReaderPanel::None;
+                self.reader_panel_display = ReaderPanel::None;
+                self.reader_panel_anim.reset_closed();
                 self.reader = Some(reader);
                 self.screen = Screen::Reader;
                 self.ensure_page_image(cx);
@@ -3135,6 +3141,8 @@ impl IrisApp {
         self.settings_open = false;
         self.book_menu = None;
         self.reader_panel = ReaderPanel::None;
+        self.reader_panel_display = ReaderPanel::None;
+        self.reader_panel_anim.reset_closed();
         self.toast = None;
 
         let already_fullscreen = window.is_fullscreen();
@@ -3238,6 +3246,7 @@ impl IrisApp {
             self.focus_handle.focus(window, cx);
         } else {
             self.reader_panel = panel;
+            self.reader_panel_display = panel;
             if panel == ReaderPanel::Search {
                 let handle = self.reader_search.read(cx).focus_handle();
                 handle.focus(window, cx);
@@ -5054,6 +5063,8 @@ impl IrisApp {
         self.clear_reader_gpu_cache(window, cx);
         self.reader = None;
         self.reader_panel = ReaderPanel::None;
+        self.reader_panel_display = ReaderPanel::None;
+        self.reader_panel_anim.reset_closed();
         self.reader_search
             .update(cx, |field, cx| field.clear(window, cx));
         if let Some((book_id, paths)) = closed {
@@ -5627,9 +5638,10 @@ impl IrisApp {
             self.update_pdf_viewport(cx);
             return;
         }
-        let is_djvu = self.reader.as_ref().is_some_and(|r| {
-            fixed_kind(&r.doc) == Some(crate::doc::FixedKind::Djvu)
-        });
+        let is_djvu = self
+            .reader
+            .as_ref()
+            .is_some_and(|r| fixed_kind(&r.doc) == Some(crate::doc::FixedKind::Djvu));
         let continuous = self.is_continuous();
         let current = current_page.min(count.saturating_sub(1));
         let spread = spread_of_page(current, mode);
@@ -6317,7 +6329,11 @@ impl IrisApp {
             let mut prefetch_forward_sharp = Vec::new();
             let mut prefetch_backward_sharp = Vec::new();
             let mut prefetch_previews = Vec::new();
-            let dir = if reader.scroll_direction < 0 { -1isize } else { 1isize };
+            let dir = if reader.scroll_direction < 0 {
+                -1isize
+            } else {
+                1isize
+            };
             let push_spread_sharp =
                 |target_row: isize,
                  out: &mut Vec<crate::pdf_scheduler::PageRenderTarget>,
@@ -6327,8 +6343,7 @@ impl IrisApp {
                     }
                     let (l, r) = spread_pages(target_row as usize, count, mode);
                     for page in l.into_iter().chain(r) {
-                        if protected_pages.contains(&page)
-                            || out.iter().any(|t| t.key.page == page)
+                        if protected_pages.contains(&page) || out.iter().any(|t| t.key.page == page)
                         {
                             continue;
                         }
@@ -7779,13 +7794,36 @@ impl Render for IrisApp {
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(Self::on_external_drop));
 
+        let now = cx.background_executor().now();
         if self.screen == Screen::Reader {
+            let panel_open = self.reader_panel != ReaderPanel::None
+                && self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| !reader.presentation);
+            if panel_open {
+                self.reader_panel_display = self.reader_panel;
+            }
+            let (panel_progress, panel_animating) =
+                self.reader_panel_anim
+                    .step(panel_open, now, cx.reduce_motion());
+            if !panel_open && !panel_animating && panel_progress <= 0.001 {
+                self.reader_panel_display = ReaderPanel::None;
+            }
+            if panel_animating {
+                window.request_animation_frame();
+            }
             self.reader_image_cache
                 .update(cx, |cache, _| cache.begin_frame());
             root = root.child(
                 gpui::image_cache(self.reader_image_cache.clone())
                     .size_full()
-                    .child(crate::ui::reader::render_reader(self, window, cx)),
+                    .child(crate::ui::reader::render_reader(
+                        self,
+                        panel_progress,
+                        window,
+                        cx,
+                    )),
             );
         } else {
             self.cover_image_cache
@@ -7796,8 +7834,6 @@ impl Render for IrisApp {
                     .child(crate::ui::library::render_library(self, window, cx)),
             );
         }
-
-        let now = cx.background_executor().now();
         let (settings_progress, settings_animating) =
             self.settings_anim
                 .step(self.settings_open, now, cx.reduce_motion());
@@ -7841,6 +7877,7 @@ pub fn plural_books(count: usize) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModalSpring {
+    config: SpringConfig,
     state: SpringState,
     updated_at: Option<Instant>,
 }
@@ -7850,13 +7887,26 @@ impl ModalSpring {
     const EPSILON: f32 = 0.001;
 
     pub(crate) fn closed() -> Self {
+        Self::with_config(Self::CONFIG)
+    }
+
+    pub(crate) fn with_config(config: SpringConfig) -> Self {
         Self {
+            config,
             state: SpringState {
                 position: 0.0,
                 velocity: 0.0,
             },
             updated_at: None,
         }
+    }
+
+    pub(crate) fn reset_closed(&mut self) {
+        self.state = SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        self.updated_at = None;
     }
 
     pub(crate) fn step(&mut self, open: bool, now: Instant, reduce_motion: bool) -> (f32, bool) {
@@ -7873,11 +7923,11 @@ impl ModalSpring {
         if let Some(prev) = self.updated_at {
             let dt = now.saturating_duration_since(prev).as_secs_f32().min(0.05);
             if dt > 0.0 {
-                self.state = Self::CONFIG.step(self.state, target, dt);
+                self.state = self.config.step(self.state, target, dt);
             }
         }
 
-        if Self::CONFIG.is_settled(self.state, target, Self::EPSILON) {
+        if self.config.is_settled(self.state, target, Self::EPSILON) {
             self.state = SpringState {
                 position: target,
                 velocity: 0.0,
@@ -7943,6 +7993,25 @@ mod tests {
         assert_eq!(spring.step(true, t0, true), (1.0, false));
         assert_eq!(
             spring.step(false, t0 + Duration::from_millis(16), true),
+            (0.0, false)
+        );
+    }
+
+    #[test]
+    fn reader_panel_spring_matches_sidebar_and_resets_cleanly() {
+        let t0 = Instant::now();
+        let mut spring = ModalSpring::with_config(crate::ui::style::SIDEBAR_SPRING);
+        let (p0, active) = spring.step(true, t0, false);
+        assert!(active);
+        assert_eq!(p0, 0.0);
+
+        let (p1, active) = spring.step(true, t0 + Duration::from_millis(16), false);
+        assert!(active);
+        assert!(p1 > 0.0 && p1 < 1.0);
+
+        spring.reset_closed();
+        assert_eq!(
+            spring.step(false, t0 + Duration::from_millis(32), false),
             (0.0, false)
         );
     }
@@ -8113,15 +8182,20 @@ mod tests {
         let scroll_h = 900.0;
         let old_step = 1000.0;
         // Identity zoom at page 0 (offset == pad_y) must not jump upward by pad_y.
-        let y_top =
-            IrisApp::continuous_zoom_scroll_y(pad_y, scroll_h, pad_y, old_step, old_step, 5000.0, 1.0);
-        assert!((y_top - pad_y).abs() < 0.01, "expected {pad_y}, got {y_top}");
+        let y_top = IrisApp::continuous_zoom_scroll_y(
+            pad_y, scroll_h, pad_y, old_step, old_step, 5000.0, 1.0,
+        );
+        assert!(
+            (y_top - pad_y).abs() < 0.01,
+            "expected {pad_y}, got {y_top}"
+        );
 
         // Zooming 2x while centered in page 5 must keep the same page-space center.
         let old_y = pad_y + 5.0 * old_step;
         let new_step = 2000.0;
-        let new_y =
-            IrisApp::continuous_zoom_scroll_y(old_y, scroll_h, pad_y, old_step, new_step, 20000.0, 1.0);
+        let new_y = IrisApp::continuous_zoom_scroll_y(
+            old_y, scroll_h, pad_y, old_step, new_step, 20000.0, 1.0,
+        );
         let old_center = old_y + scroll_h * 0.5 - pad_y;
         let new_center = new_y + scroll_h * 0.5 - pad_y;
         assert!(
@@ -8137,7 +8211,8 @@ mod tests {
         let old_frame = 1000.0;
         let new_frame = 1400.0;
         let old_offset = 180.0; // near bottom of 1000px frame (max=200)
-        let new_offset = IrisApp::zoom_scroll_axis(old_offset, scroll_dim, old_frame, new_frame, 1.0);
+        let new_offset =
+            IrisApp::zoom_scroll_axis(old_offset, scroll_dim, old_frame, new_frame, 1.0);
         let expected_center = (old_offset + scroll_dim * 0.5) * (new_frame / old_frame);
         assert!(
             ((new_offset + scroll_dim * 0.5) - expected_center).abs() <= 1.0,
@@ -8430,7 +8505,10 @@ mod tests {
             let (k, i) = make_page(p);
             cache.insert_l1_protected(k, i, &protected);
         }
-        assert!(cache.l1.contains(&k0), "visible sharp page must stay resident");
+        assert!(
+            cache.l1.contains(&k0),
+            "visible sharp page must stay resident"
+        );
         assert!(cache.l1_bytes <= L1_PAGE_CACHE_MAX_BYTES);
     }
 

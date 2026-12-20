@@ -278,9 +278,7 @@ fn task_is_stale(
             .any(|t| !ready_sharp.contains(&(vp.book_id, t.key)));
     match active {
         ActiveTaskKind::Sharp { book_id, key } => {
-            book_id != vp.book_id
-                || is_fast
-                || !vp.visible_sharp.iter().any(|t| t.key == key)
+            book_id != vp.book_id || is_fast || !vp.visible_sharp.iter().any(|t| t.key == key)
         }
         ActiveTaskKind::Preview { book_id, page } => {
             book_id != vp.book_id || !vp.visible_previews.iter().any(|(p, _, _)| *p == page)
@@ -383,7 +381,11 @@ fn pick_next_task(state: &SchedulerShared) -> Option<SelectedTask> {
     }
 
     // Priority 4 (Low): lightweight fallback previews for fast scrollbar jumps.
-    for &(page, w, h) in vp.visible_previews.iter().chain(vp.prefetch_previews.iter()) {
+    for &(page, w, h) in vp
+        .visible_previews
+        .iter()
+        .chain(vp.prefetch_previews.iter())
+    {
         if !state.ready_previews.contains(&(book_id, page))
             && !state.failed_previews.contains(&(book_id, page))
         {

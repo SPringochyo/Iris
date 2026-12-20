@@ -3,7 +3,7 @@
 //! Tokens are expressed in chrome pixels and scaled with [`crate::ui::metrics::px`]
 //! at call sites. Colour roles live in [`crate::theme::Palette`].
 
-use gpui::{BoxShadow, Div, Hsla, Styled, div, px as raw_px};
+use gpui::{BoxShadow, Div, Hsla, SpringConfig, Styled, div, px as raw_px};
 
 use crate::ui::metrics::px;
 
@@ -27,6 +27,8 @@ pub const ICON_BUTTON_SIZE: f32 = 32.0;
 pub const QUIET_ICON_SIZE: f32 = 24.0;
 /// Hard shadow offset for buttons and floating layers.
 pub const SHADOW_OFFSET: f32 = 2.0;
+/// Critically damped spring curve shared by the library sidebar and reader panels.
+pub const SIDEBAR_SPRING: SpringConfig = SpringConfig::new(440.0, 42.0, 1.0);
 
 /// Solid backing blocks for a raised surface.
 ///

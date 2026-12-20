@@ -159,6 +159,7 @@ type PageBoundsList = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
 
 pub(crate) fn render_reader(
     app: &mut IrisApp,
+    panel_progress: f32,
     window: &mut Window,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
@@ -338,10 +339,14 @@ pub(crate) fn render_reader(
         .into_any_element(),
     );
 
-    if !presentation && panel != ReaderPanel::None {
+    let display_panel = app.reader_panel_display;
+    if !presentation && display_panel != ReaderPanel::None && panel_progress > 0.001 {
         root = root.child(render_panel(
             app,
             reader,
+            display_panel,
+            panel_progress,
+            panel != ReaderPanel::None,
             &palette,
             bookmarks,
             panel_bounds,
@@ -2792,11 +2797,7 @@ fn render_footer(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.set_reader_zoom(1.0, Some(window), cx);
                         }))
-                        .child(if (reader.zoom - 1.0).abs() < 0.01 {
-                            tr("Вписать", "Fit").to_string()
-                        } else {
-                            format!("{:.0}%", reader.zoom * 100.0)
-                        }),
+                        .child(format!("{:.0}%", reader.zoom * 100.0)),
                 )
                 .child(icon_button(
                     "zoom-in",
@@ -3155,18 +3156,22 @@ fn render_reader_settings(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_panel(
     app: &IrisApp,
     reader: &ReaderState,
+    panel: ReaderPanel,
+    progress: f32,
+    interactive: bool,
     palette: &Palette,
     bookmarks: &[Bookmark],
     panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &mut Context<IrisApp>,
 ) -> AnyElement {
-    let panel = reader.panel;
     if panel == ReaderPanel::None {
         return div().into_any_element();
     }
+    let t = progress.clamp(0.0, 1.0);
     let title = match panel {
         ReaderPanel::Contents => tr("Содержание", "Contents"),
         ReaderPanel::Search => tr("Поиск", "Search"),
@@ -3183,21 +3188,16 @@ fn render_panel(
         ReaderPanel::None => div().into_any_element(),
     };
 
-    let panel_el = div()
+    let mut panel_el = div()
         .id("reader-panel")
-        .occlude()
-        .absolute()
-        .top(px(0.))
-        .right(px(0.))
-        .bottom(px(0.))
-        .w(px(PANEL_WIDTH))
         .flex()
         .flex_col()
+        .flex_none()
+        .w(px(PANEL_WIDTH))
+        .h_full()
         .bg(palette.surface)
         .border_l(px(style::STROKE_STRONG))
         .border_color(palette.border_strong)
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex()
@@ -3226,18 +3226,38 @@ fn render_panel(
                 )),
         )
         .child(body);
+    if interactive {
+        panel_el = panel_el
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+    }
 
-    let scrim = div()
+    let panel_clip = div()
+        .absolute()
+        .top(px(0.))
+        .right(px(0.))
+        .bottom(px(0.))
+        .w(px(PANEL_WIDTH * t))
+        .flex()
+        .justify_start()
+        .overflow_hidden()
+        .child(panel_el);
+
+    let mut scrim = div()
         .id("reader-panel-scrim")
-        .occlude()
         .absolute()
         .top(px(0.))
         .left(px(0.))
-        .right(px(PANEL_WIDTH))
+        .right(px(PANEL_WIDTH * t))
         .bottom(px(0.))
-        .bg(gpui::rgba(0x00000033))
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, window, cx| this.close_panel(window, cx)));
+        .bg(gpui::rgba(0x00000033).opacity(t));
+    if interactive {
+        scrim = scrim
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.close_panel(window, cx)));
+    }
 
     div()
         .absolute()
@@ -3249,7 +3269,7 @@ fn render_panel(
             panel_bounds.set(children.get(1).copied());
         })
         .child(scrim)
-        .child(panel_el)
+        .child(panel_clip)
         .into_any_element()
 }
 

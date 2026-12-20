@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnimationExt, AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, IntoElement,
-    ListSizingBehavior, SharedString, SpringAnimation, SpringConfig, WeakEntity, Window, div,
-    relative, rgb, uniform_list, white,
+    ListSizingBehavior, SharedString, SpringAnimation, WeakEntity, Window, div, relative, rgb,
+    uniform_list, white,
 };
 
 use crate::ui::metrics::px;
@@ -59,10 +59,10 @@ pub(crate) fn render_library(
         .child(render_sidebar(app, stats, &folder_counts, &palette, cx))
         .with_spring(
             "library-sidebar-spring",
-            SpringAnimation::new(SpringConfig::new(440.0, 42.0, 1.0)).to(sidebar_open),
+            SpringAnimation::new(style::SIDEBAR_SPRING).to(sidebar_open),
             move |el, phase| {
                 let t = phase.0.clamp(0.0, 1.0);
-                el.w(full_width * t).opacity(t)
+                el.w(full_width * t)
             },
         );
     let main = render_main(
