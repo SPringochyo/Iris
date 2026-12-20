@@ -965,6 +965,7 @@ pub fn load_pptx(path: &Path) -> Result<Document, String> {
             kind: FixedKind::Slides,
             page_count,
             aspect: 16.0 / 9.0,
+            page_metrics: Vec::new(),
             slides,
             source: None,
             pdf_session: None,

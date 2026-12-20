@@ -7,7 +7,9 @@ mod app;
 mod doc;
 mod i18n;
 mod model;
+mod pdf_scheduler;
 mod search;
+mod telemetry;
 mod text_field;
 mod theme;
 mod ui;
@@ -28,10 +30,10 @@ fn configure_linux_runtime() {
         }
         const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
         const M_ARENA_MAX: std::ffi::c_int = -8;
-        // Keep large page bitmaps (>= 256 KiB) on direct mmap/munmap so freed buffers return to
-        // Linux immediately instead of remaining trapped inside per-thread 64 MB glibc arenas.
-        let _ = mallopt(M_MMAP_THRESHOLD, 256 * 1024);
-        let _ = mallopt(M_ARENA_MAX, 4);
+        // Keep tile/page bitmaps (>= 128 KiB) on direct mmap/munmap so freed buffers return
+        // to Linux immediately instead of remaining trapped inside per-thread glibc arenas.
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_ARENA_MAX, 2);
     }
 
     configure_linux_gpu_env();

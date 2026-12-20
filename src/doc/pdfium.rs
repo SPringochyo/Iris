@@ -7,9 +7,11 @@
 //! round-trips.
 
 use super::{LinkTarget, PageLink, PageRect, PageWord, TocItem};
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::RenderImage;
@@ -28,6 +30,34 @@ type FpdfLink = *mut c_void;
 type FpdfTextPage = *mut c_void;
 type FpdfDword = u32;
 
+/// Lightweight geometry metadata extracted once per page when opening a document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageMetrics {
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub rotation: u8,
+}
+
+impl PageMetrics {
+    pub const fn uniform(aspect: f32) -> Self {
+        let w = 595.0f32;
+        let h = if aspect > 0.01 { w * aspect } else { 842.0 };
+        Self {
+            width_pt: w,
+            height_pt: h,
+            rotation: 0,
+        }
+    }
+
+    pub fn aspect(&self) -> f32 {
+        if self.width_pt > 0.01 && self.height_pt > 0.01 {
+            self.height_pt / self.width_pt
+        } else {
+            842.0 / 595.0
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct FsRectF {
@@ -37,6 +67,35 @@ struct FsRectF {
     bottom: f32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct FsSizeF {
+    width: f32,
+    height: f32,
+}
+
+#[repr(C)]
+struct IfSdkPause {
+    version: c_int,
+    need_to_pause_now: Option<unsafe extern "C" fn(*mut IfSdkPause) -> c_int>,
+    user: *mut c_void,
+}
+
+unsafe extern "C" fn pdfium_need_to_pause_now(pause: *mut IfSdkPause) -> c_int {
+    if pause.is_null() {
+        return 0;
+    }
+    let user = unsafe { (*pause).user };
+    if user.is_null() {
+        return 0;
+    }
+    let flag = unsafe { &*(user as *const AtomicBool) };
+    c_int::from(flag.load(Ordering::Relaxed))
+}
+
+const FPDF_RENDER_READY: c_int = 0;
+const FPDF_RENDER_TOBECONTINUED: c_int = 1;
+
 const PDFACTION_URI: c_ulong = 3;
 const MAX_URI_LEN: c_ulong = 64 * 1024;
 
@@ -45,9 +104,42 @@ const FPDF_ANNOT: c_int = 0x01;
 const FPDF_LCD_TEXT: c_int = 0x02;
 #[cfg(unix)]
 const MMAP_TRIM_MIN_BYTES: usize = 4 * 1024 * 1024;
-const RENDERS_PER_MMAP_TRIM: u32 = 8;
-const RENDERS_PER_SESSION_REOPEN: u32 = 24;
+const PAGES_PER_MMAP_TRIM: usize = 8;
+const UNIQUE_PAGES_PER_SESSION_REOPEN: usize = 20;
 const SESSION_REOPEN_MIN_PAGES: usize = 40;
+
+static ACTIVE_PDFIUM_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+const POOL_TILE_BYTES: usize = 256 * 256 * 4;
+const MAX_POOLED_TILE_BUFFERS: usize = 8;
+
+static TILE_BUFFER_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn take_render_buffer(byte_len: usize) -> Vec<u8> {
+    if byte_len <= POOL_TILE_BYTES
+        && let Some(pool) = TILE_BUFFER_POOL.get()
+        && let Ok(mut bufs) = pool.lock()
+        && let Some(mut buf) = bufs.pop()
+    {
+        if buf.len() != byte_len {
+            buf.resize(byte_len, 0);
+        }
+        return buf;
+    }
+    vec![0u8; byte_len]
+}
+
+fn return_render_buffer(mut buf: Vec<u8>) {
+    if buf.capacity() >= POOL_TILE_BYTES && buf.capacity() <= POOL_TILE_BYTES * 2 {
+        buf.clear();
+        let pool = TILE_BUFFER_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_TILE_BUFFERS)));
+        if let Ok(mut bufs) = pool.lock()
+            && bufs.len() < MAX_POOLED_TILE_BUFFERS
+        {
+            bufs.push(buf);
+        }
+    }
+}
 
 struct PdfiumApi {
     _lib: Library,
@@ -64,6 +156,24 @@ struct PdfiumApi {
     bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
     render_page_bitmap:
         unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
+    render_page_bitmap_start: Option<
+        unsafe extern "C" fn(
+            FpdfBitmap,
+            FpdfPage,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *mut IfSdkPause,
+        ) -> c_int,
+    >,
+    render_page_continue: Option<unsafe extern "C" fn(FpdfPage, *mut IfSdkPause) -> c_int>,
+    render_page_close: Option<unsafe extern "C" fn(FpdfPage)>,
+    get_page_size_by_index_f:
+        Option<unsafe extern "C" fn(FpdfDocument, c_int, *mut FsSizeF) -> c_int>,
+    page_get_rotation: Option<unsafe extern "C" fn(FpdfPage) -> c_int>,
     get_meta_text:
         Option<unsafe extern "C" fn(FpdfDocument, *const c_char, *mut c_void, c_ulong) -> c_ulong>,
     bookmark_get_first_child:
@@ -252,6 +362,50 @@ fn load_api() -> Result<&'static PdfiumApi, String> {
                                         b"FPDF_RenderPageBitmap\0"
                                     )
                                     .map_err(|e| e.to_string())?,
+                                render_page_bitmap_start: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfBitmap,
+                                        FpdfPage,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        c_int,
+                                        *mut IfSdkPause,
+                                    ) -> c_int>(
+                                        b"FPDF_RenderPageBitmap_Start\0"
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                render_page_continue: lib
+                                    .get::<unsafe extern "C" fn(FpdfPage, *mut IfSdkPause) -> c_int>(
+                                        b"FPDF_RenderPage_Continue\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                render_page_close: lib
+                                    .get::<unsafe extern "C" fn(FpdfPage)>(
+                                        b"FPDF_RenderPage_Close\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                get_page_size_by_index_f: lib
+                                    .get::<unsafe extern "C" fn(
+                                        FpdfDocument,
+                                        c_int,
+                                        *mut FsSizeF,
+                                    ) -> c_int>(
+                                        b"FPDF_GetPageSizeByIndexF\0"
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
+                                page_get_rotation: lib
+                                    .get::<unsafe extern "C" fn(FpdfPage) -> c_int>(
+                                        b"FPDFPage_GetRotation\0",
+                                    )
+                                    .ok()
+                                    .map(|sym| *sym),
                                 get_meta_text: lib
                                     .get::<unsafe extern "C" fn(
                                         FpdfDocument,
@@ -447,6 +601,7 @@ pub struct PdfSession {
     inner: Mutex<PdfSessionInner>,
     page_count: usize,
     aspect: f32,
+    page_metrics: Vec<PageMetrics>,
 }
 
 impl std::fmt::Debug for PdfSession {
@@ -463,8 +618,8 @@ struct PdfSessionInner {
     doc: FpdfDocument,
     _mmap: Mmap,
     _file: File,
-    renders_since_trim: u32,
-    renders_since_reopen: u32,
+    pages_since_trim: HashSet<usize>,
+    pages_since_reopen: HashSet<usize>,
 }
 
 // SAFETY: Access is guarded by `PdfSession::inner` and `PDFIUM_LOCK`.
@@ -530,30 +685,64 @@ impl PdfSession {
             unsafe { (api.close_document)(doc) };
             return Err("В PDF нет страниц".to_string());
         }
-        let page0 = unsafe { (api.load_page)(doc, 0) };
-        let aspect = if !page0.is_null() {
-            let w = unsafe { (api.get_page_width_f)(page0) };
-            let h = unsafe { (api.get_page_height_f)(page0) };
-            unsafe { (api.close_page)(page0) };
-            if w > 0.0 && h > 0.0 {
-                h / w
-            } else {
-                842.0 / 595.0
+        let page_count_usize = page_count as usize;
+        let mut page_metrics = Vec::with_capacity(page_count_usize);
+        if let Some(get_size) = api.get_page_size_by_index_f {
+            for idx in 0..page_count {
+                let mut sz = FsSizeF::default();
+                let ok = unsafe { get_size(doc, idx, &mut sz) };
+                if ok != 0 && sz.width > 0.01 && sz.height > 0.01 {
+                    page_metrics.push(PageMetrics {
+                        width_pt: sz.width,
+                        height_pt: sz.height,
+                        rotation: 0,
+                    });
+                } else {
+                    page_metrics.push(PageMetrics::uniform(842.0 / 595.0));
+                }
             }
         } else {
-            842.0 / 595.0
-        };
+            let page0 = unsafe { (api.load_page)(doc, 0) };
+            let metric0 = if !page0.is_null() {
+                let w = unsafe { (api.get_page_width_f)(page0) };
+                let h = unsafe { (api.get_page_height_f)(page0) };
+                let rot = api
+                    .page_get_rotation
+                    .map_or(0, |f| (unsafe { f(page0) }.clamp(0, 3)) as u8);
+                unsafe { (api.close_page)(page0) };
+                if w > 0.01 && h > 0.01 {
+                    PageMetrics {
+                        width_pt: w,
+                        height_pt: h,
+                        rotation: rot,
+                    }
+                } else {
+                    PageMetrics::uniform(842.0 / 595.0)
+                }
+            } else {
+                PageMetrics::uniform(842.0 / 595.0)
+            };
+            page_metrics.resize(page_count_usize, metric0);
+        }
+        // Use the median/dominant page aspect (page 1 if present on books with small covers).
+        let ref_metric = page_metrics
+            .get(1)
+            .or_else(|| page_metrics.first())
+            .copied()
+            .unwrap_or_else(|| PageMetrics::uniform(842.0 / 595.0));
+        let aspect = ref_metric.aspect();
 
         Ok(Arc::new(Self {
             inner: Mutex::new(PdfSessionInner {
                 doc,
                 _mmap: mmap,
                 _file: file,
-                renders_since_trim: 0,
-                renders_since_reopen: 0,
+                pages_since_trim: HashSet::with_capacity(PAGES_PER_MMAP_TRIM),
+                pages_since_reopen: HashSet::with_capacity(UNIQUE_PAGES_PER_SESSION_REOPEN),
             }),
-            page_count: page_count as usize,
+            page_count: page_count_usize,
             aspect,
+            page_metrics,
         }))
     }
 
@@ -565,6 +754,15 @@ impl PdfSession {
     #[allow(dead_code)]
     pub fn aspect(&self) -> f32 {
         self.aspect
+    }
+
+    pub fn page_metrics(&self) -> &[PageMetrics] {
+        &self.page_metrics
+    }
+
+    #[allow(dead_code)]
+    pub fn active_pages() -> usize {
+        ACTIVE_PDFIUM_PAGES.load(Ordering::Relaxed)
     }
 
     /// Zero-copy rasterization of either a full page or a clipped tile `(left, top, right, bottom)`
@@ -590,6 +788,25 @@ impl PdfSession {
         clip_rect: Option<(i32, i32, i32, i32)>,
         lcd_text: bool,
     ) -> Result<Arc<RenderImage>, String> {
+        self.render_region_cancellable(page_index, full_w, full_h, clip_rect, lcd_text, None)?
+            .ok_or_else(|| "Рендер страницы PDF отменён".to_string())
+    }
+
+    /// Cooperative cancellable rasterization via `FPDF_RenderPageBitmap_Start` + `IFSDK_PAUSE`.
+    /// Returns `Ok(None)` immediately when `cancel` becomes `true`.
+    pub fn render_region_cancellable(
+        &self,
+        page_index: usize,
+        full_w: i32,
+        full_h: i32,
+        clip_rect: Option<(i32, i32, i32, i32)>,
+        lcd_text: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Arc<RenderImage>>, String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            crate::telemetry::record_cancelled();
+            return Ok(None);
+        }
         let api = load_api()?;
         let full_w = full_w.max(1);
         let full_h = full_h.max(1);
@@ -606,13 +823,33 @@ impl PdfSession {
         let byte_len = (stride as usize)
             .checked_mul(tile_h as usize)
             .ok_or_else(|| "Переполнение размера буфера изображения".to_string())?;
-        let mut bgra = vec![0u8; byte_len];
+        crate::telemetry::record_raster_alloc(
+            page_index,
+            full_w,
+            full_h,
+            tile_w,
+            tile_h,
+            clip_rect.is_some(),
+            byte_len,
+        );
+        let mut bgra = take_render_buffer(byte_len);
+        let flags = if lcd_text {
+            FPDF_ANNOT | FPDF_LCD_TEXT
+        } else {
+            FPDF_ANNOT
+        };
 
+        let mut cancelled = false;
         {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| "PDF session lock poisoned".to_string())?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return_render_buffer(bgra);
+                crate::telemetry::record_cancelled();
+                return Ok(None);
+            }
             let _guard = PDFIUM_LOCK
                 .lock()
                 .map_err(|_| "PDFium lock poisoned".to_string())?;
@@ -623,6 +860,8 @@ impl PdfSession {
                     page_index + 1
                 ));
             }
+            let active = ACTIVE_PDFIUM_PAGES.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::telemetry::set_active_engine_pages(active);
             let bitmap = unsafe {
                 (api.bitmap_create_ex)(
                     tile_w,
@@ -634,35 +873,75 @@ impl PdfSession {
             };
             if bitmap.is_null() {
                 unsafe { (api.close_page)(page) };
+                let active = ACTIVE_PDFIUM_PAGES.fetch_sub(1, Ordering::Relaxed) - 1;
+                crate::telemetry::set_active_engine_pages(active);
                 return Err("Не удалось выделить PDFium-битмап".to_string());
             }
             unsafe {
                 (api.bitmap_fill_rect)(bitmap, 0, 0, tile_w, tile_h, 0xFFFF_FFFF);
-                (api.render_page_bitmap)(
-                    bitmap,
-                    page,
-                    -left,
-                    -top,
-                    full_w,
-                    full_h,
-                    0,
-                    if lcd_text {
-                        FPDF_ANNOT | FPDF_LCD_TEXT
-                    } else {
-                        FPDF_ANNOT
-                    },
-                );
+                if let (
+                    Some(cancel_flag),
+                    Some(start_fn),
+                    Some(cont_fn),
+                    Some(close_fn),
+                ) = (
+                    cancel,
+                    api.render_page_bitmap_start,
+                    api.render_page_continue,
+                    api.render_page_close,
+                ) {
+                    let mut pause = IfSdkPause {
+                        version: 1,
+                        need_to_pause_now: Some(pdfium_need_to_pause_now),
+                        user: (cancel_flag as *const AtomicBool).cast_mut().cast::<c_void>(),
+                    };
+                    let mut status = start_fn(
+                        bitmap,
+                        page,
+                        -left,
+                        -top,
+                        full_w,
+                        full_h,
+                        0,
+                        flags,
+                        &mut pause,
+                    );
+                    while status == FPDF_RENDER_TOBECONTINUED {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            break;
+                        }
+                        status = cont_fn(page, &mut pause);
+                    }
+                    if status != FPDF_RENDER_READY && cancel_flag.load(Ordering::Relaxed) {
+                        cancelled = true;
+                    }
+                    close_fn(page);
+                } else {
+                    (api.render_page_bitmap)(
+                        bitmap,
+                        page,
+                        -left,
+                        -top,
+                        full_w,
+                        full_h,
+                        0,
+                        flags,
+                    );
+                }
                 (api.bitmap_destroy)(bitmap);
                 (api.close_page)(page);
             }
+            let active = ACTIVE_PDFIUM_PAGES.fetch_sub(1, Ordering::Relaxed) - 1;
+            crate::telemetry::set_active_engine_pages(active);
 
-            inner.renders_since_trim = inner.renders_since_trim.saturating_add(1);
-            inner.renders_since_reopen = inner.renders_since_reopen.saturating_add(1);
-            if inner.renders_since_reopen >= RENDERS_PER_SESSION_REOPEN
+            inner.pages_since_trim.insert(page_index);
+            inner.pages_since_reopen.insert(page_index);
+            if inner.pages_since_reopen.len() >= UNIQUE_PAGES_PER_SESSION_REOPEN
                 && self.page_count >= SESSION_REOPEN_MIN_PAGES
             {
-                inner.renders_since_reopen = 0;
-                inner.renders_since_trim = 0;
+                inner.pages_since_reopen.clear();
+                inner.pages_since_trim.clear();
                 // Reopen on the read-only mmap to flush PDFium's internal C++ object/font caches.
                 let reopened = unsafe {
                     (api.load_mem_document64)(
@@ -677,14 +956,20 @@ impl PdfSession {
                     unsafe { (api.close_document)(old) };
                     inner.trim_mmap_rss();
                     crate::app::trim_allocator_heap();
+                    crate::telemetry::record_session_reopen();
                 }
-            } else if inner.renders_since_trim >= RENDERS_PER_MMAP_TRIM {
-                inner.renders_since_trim = 0;
+            } else if inner.pages_since_trim.len() >= PAGES_PER_MMAP_TRIM {
+                inner.pages_since_trim.clear();
                 inner.trim_mmap_rss();
             }
         }
 
-        bgra_bytes_to_render_image(tile_w as u32, tile_h as u32, bgra)
+        if cancelled {
+            return_render_buffer(bgra);
+            crate::telemetry::record_cancelled();
+            return Ok(None);
+        }
+        bgra_bytes_to_render_image(tile_w as u32, tile_h as u32, bgra).map(Some)
     }
 }
 
@@ -1463,6 +1748,38 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    #[test]
+    fn pdfium_reads_page_metrics_and_supports_cancel() {
+        let bytes = minimal_pdf_with_link();
+        let dir = std::env::temp_dir().join(format!(
+            "iris-pdfium-metrics-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        let session = match PdfSession::open(&path) {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        assert_eq!(session.page_count(), 1);
+        assert_eq!(session.page_metrics().len(), 1);
+        assert!((session.page_metrics()[0].width_pt - 200.0).abs() < 0.5);
+        assert!((session.page_metrics()[0].height_pt - 200.0).abs() < 0.5);
+        let cancel = AtomicBool::new(true);
+        let res = session.render_region_cancellable(0, 256, 256, None, false, Some(&cancel)).unwrap();
+        assert!(res.is_none());
+        assert_eq!(PdfSession::active_pages(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1548,10 +1548,12 @@ fn render_fixed_page_box(
                 palette,
                 cx.listener(|this, _, _, cx| {
                     if let Some(reader) = this.reader.as_mut() {
+                        let book_id = reader.book_id;
                         reader.image_error = None;
                         reader.last_page_key = None;
                         reader.last_secondary_page_key = None;
                         reader.failed_page_keys.clear();
+                        this.pdf_scheduler.clear_failed(book_id);
                     }
                     this.ensure_page_image(cx);
                     cx.notify();

@@ -30,6 +30,10 @@ unicode-segmentation = "1"
 [build-dependencies]
 embed-resource = "3.0"
 
+[features]
+default = []
+mem-telemetry = []
+
 [profile.dev]
 opt-level = 1
 

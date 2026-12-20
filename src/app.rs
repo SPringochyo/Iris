@@ -235,18 +235,19 @@ pub(crate) struct SearchHit {
     pub location: SearchLocation,
 }
 
-pub(crate) const L1_PAGE_CACHE_CAPACITY: usize = 5;
-pub(crate) const L1_PAGE_CACHE_MAX_BYTES: usize = 40 * 1024 * 1024;
-pub(crate) const TWO_PAGE_L1_PAGE_CACHE_CAPACITY: usize = 8;
+pub(crate) const L1_PAGE_CACHE_CAPACITY: usize = 8;
+pub(crate) const L1_PAGE_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+pub(crate) const TWO_PAGE_L1_PAGE_CACHE_CAPACITY: usize = 10;
 pub(crate) const TWO_PAGE_L1_PAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const L1_PAGE_CACHE_MIN_ENTRIES: usize = 2;
-pub(crate) const L2_THUMB_CACHE_CAPACITY: usize = 24;
-pub(crate) const L2_THUMB_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const L2_THUMB_WIDTH_PX: u32 = 160;
+pub(crate) const L2_THUMB_CACHE_CAPACITY: usize = 32;
+pub(crate) const L2_THUMB_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const L2_THUMB_WIDTH_PX: u32 = crate::pdf_scheduler::PREVIEW_WIDTH_PX;
 pub(crate) const FLOW_VIRTUALIZE_THRESHOLD: usize = 24;
 pub(crate) const CLIP_THRESHOLD_PX: i32 = 4096;
 pub(crate) const SUPERSAMPLE_2X_MAX_PHYS_W: u32 = 1350;
 pub(crate) const SUPERSAMPLE_2X_MAX_DIM: u32 = 4096;
+pub(crate) const MAX_PREFETCH_SHARP_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Returns freed heap pages from glibc arenas back to the OS on Linux.
 pub(crate) fn trim_allocator_heap() {
@@ -296,6 +297,132 @@ impl PageCache {
             l2_bytes: 0,
             pending_gpu_drops: Vec::new(),
         }
+    }
+
+    pub fn insert_l1_protected(
+        &mut self,
+        key: PageKey,
+        image: Arc<gpui::RenderImage>,
+        protected_pages: &HashSet<usize>,
+    ) -> Vec<PageKey> {
+        let mut evicted_keys = Vec::new();
+        let same_ptr = self
+            .l1
+            .peek(&key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &image));
+        if same_ptr {
+            self.l1.promote(&key);
+            return evicted_keys;
+        }
+        // Reclaim obsolete zoom widths for this same page before pushing so neighbors are not evicted.
+        let obsolete: Vec<PageKey> = self
+            .l1
+            .iter()
+            .filter(|(k, _)| {
+                k.page == key.page
+                    && (k.width_px != key.width_px || k.height_px != key.height_px)
+                    && (key.clip.is_none() || k.clip.is_some())
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for old_key in obsolete {
+            if let Some(evicted) = self.l1.pop(&old_key) {
+                self.l1_bytes = self
+                    .l1_bytes
+                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
+                self.pending_gpu_drops.push(evicted);
+                evicted_keys.push(old_key);
+            }
+        }
+        let new_bytes = crate::ui::render_image_bytes(&image);
+        if let Some(replaced) = self.l1.pop(&key) {
+            self.l1_bytes = self
+                .l1_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&replaced));
+            self.pending_gpu_drops.push(replaced);
+        }
+        while self.l1.len() >= L1_PAGE_CACHE_MIN_ENTRIES
+            && self.l1_bytes + new_bytes > self.l1_max_bytes
+        {
+            let candidate = self
+                .l1
+                .iter()
+                .rev()
+                .find(|(k, _)| !protected_pages.contains(&k.page))
+                .map(|(k, _)| *k);
+            let Some(evict_key) = candidate else {
+                break;
+            };
+            if let Some(evicted) = self.l1.pop(&evict_key) {
+                self.l1_bytes = self
+                    .l1_bytes
+                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
+                self.pending_gpu_drops.push(evicted);
+                evicted_keys.push(evict_key);
+            }
+        }
+        if let Some((old_key, evicted)) = self.l1.push(key, image) {
+            self.l1_bytes = self
+                .l1_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&evicted));
+            self.pending_gpu_drops.push(evicted);
+            evicted_keys.push(old_key);
+        }
+        self.l1_bytes += new_bytes;
+        self.sync_telemetry();
+        evicted_keys
+    }
+
+    pub fn insert_l2_protected(
+        &mut self,
+        page: usize,
+        thumb: Arc<gpui::RenderImage>,
+        protected_pages: &HashSet<usize>,
+    ) -> Vec<usize> {
+        let mut evicted_pages = Vec::new();
+        let same_ptr = self
+            .l2_thumbs
+            .peek(&page)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &thumb));
+        if same_ptr {
+            self.l2_thumbs.promote(&page);
+            return evicted_pages;
+        }
+        let new_bytes = crate::ui::render_image_bytes(&thumb);
+        if let Some(replaced) = self.l2_thumbs.pop(&page) {
+            self.l2_bytes = self
+                .l2_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&replaced));
+            self.pending_gpu_drops.push(replaced);
+        }
+        while !self.l2_thumbs.is_empty() && self.l2_bytes + new_bytes > L2_THUMB_CACHE_MAX_BYTES {
+            let candidate = self
+                .l2_thumbs
+                .iter()
+                .rev()
+                .find(|(p, _)| !protected_pages.contains(p))
+                .map(|(p, _)| *p);
+            let Some(evict_page) = candidate else {
+                break;
+            };
+            if let Some(evicted) = self.l2_thumbs.pop(&evict_page) {
+                self.l2_bytes = self
+                    .l2_bytes
+                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
+                self.pending_gpu_drops.push(evicted);
+                evicted_pages.push(evict_page);
+            }
+        }
+        if let Some((old_page, evicted)) = self.l2_thumbs.push(page, thumb) {
+            self.l2_bytes = self
+                .l2_bytes
+                .saturating_sub(crate::ui::render_image_bytes(&evicted));
+            self.pending_gpu_drops.push(evicted);
+            evicted_pages.push(old_page);
+        }
+        self.l2_bytes += new_bytes;
+        self.sync_telemetry();
+        evicted_pages
     }
 
     pub fn insert_l1(&mut self, key: PageKey, image: Arc<gpui::RenderImage>) {
@@ -352,6 +479,7 @@ impl PageCache {
             self.pending_gpu_drops.push(evicted);
         }
         self.l1_bytes += new_bytes;
+        self.sync_telemetry();
     }
 
     /// Two-page spreads cache visible rows (two pages per row) within a larger
@@ -427,6 +555,7 @@ impl PageCache {
             self.pending_gpu_drops.push(evicted);
         }
         self.l2_bytes += new_bytes;
+        self.sync_telemetry();
     }
 
     /// Resolves the sharpest available image for painting without disk syscalls.
@@ -482,6 +611,24 @@ impl PageCache {
         self.l2_thumbs.peek(&page).cloned()
     }
 
+    pub fn sync_telemetry(&self) {
+        #[cfg(any(debug_assertions, feature = "mem-telemetry"))]
+        {
+            let drop_bytes: usize = self
+                .pending_gpu_drops
+                .iter()
+                .map(|img| crate::ui::render_image_bytes(img))
+                .sum();
+            crate::telemetry::set_cache_state(
+                self.l1_bytes,
+                self.l1.len(),
+                self.l2_bytes,
+                drop_bytes,
+                self.pending_gpu_drops.len(),
+            );
+        }
+    }
+
     pub fn clear_all(&mut self) {
         for (_, img) in self.l1.iter() {
             self.pending_gpu_drops.push(img.clone());
@@ -493,6 +640,7 @@ impl PageCache {
         self.l2_thumbs.clear();
         self.l1_bytes = 0;
         self.l2_bytes = 0;
+        self.sync_telemetry();
     }
 }
 
@@ -599,6 +747,10 @@ pub(crate) struct ReaderState {
     pub last_page_key: Option<PageKey>,
     pub last_secondary_page_key: Option<PageKey>,
     pub failed_page_keys: HashSet<PageKey>,
+    pub scroll_velocity: f32,
+    pub scroll_direction: i8,
+    pub last_scroll_sample: Option<(std::time::Instant, f32)>,
+    pub active_pdf_pages: HashSet<usize>,
     pub image_error: Option<String>,
     pub footer_scrollbar_drag: Rc<RefCell<Option<f32>>>,
     pub toc_collapsed: HashSet<usize>,
@@ -709,6 +861,10 @@ impl ReaderState {
             last_page_key: None,
             last_secondary_page_key: None,
             failed_page_keys: HashSet::new(),
+            scroll_velocity: 0.0,
+            scroll_direction: 0,
+            last_scroll_sample: None,
+            active_pdf_pages: HashSet::new(),
             image_error: None,
             footer_scrollbar_drag: Rc::new(RefCell::new(None)),
             toc_collapsed,
@@ -1638,6 +1794,9 @@ pub struct IrisApp {
     pub(crate) page_jobs: HashSet<(u64, PageKey)>,
     pub(crate) page_queue: VecDeque<PageJob>,
     pub(crate) page_workers: usize,
+    pub(crate) pdf_scheduler: crate::pdf_scheduler::PdfScheduler,
+    pdf_pump_active: bool,
+    pdf_velocity_reset_gen: u64,
     pending_disk_cache_cleanups: Vec<(u64, Vec<PathBuf>)>,
     reader_exit_generation: u64,
     pub(crate) backdrop_seed: u64,
@@ -1753,6 +1912,9 @@ impl IrisApp {
             page_jobs: HashSet::new(),
             page_queue: VecDeque::new(),
             page_workers: 0,
+            pdf_scheduler: crate::pdf_scheduler::PdfScheduler::new(),
+            pdf_pump_active: false,
+            pdf_velocity_reset_gen: 0,
             pending_disk_cache_cleanups: Vec::new(),
             reader_exit_generation: 0,
             backdrop_seed: crate::ui::backdrop::next_seed(),
@@ -3578,6 +3740,7 @@ impl IrisApp {
                         reader
                             .page_words_cache
                             .insert(page, result.unwrap_or_default());
+                        crate::telemetry::set_word_cache_pages(reader.page_words_cache.len());
                         const MAX_CACHED_WORD_PAGES: usize = 12;
                         let mode = if reader.presentation {
                             SpreadMode::Single
@@ -3605,6 +3768,9 @@ impl IrisApp {
                                 .max_by_key(|&p| p.abs_diff(current));
                             if let Some(evict) = evict {
                                 reader.page_words_cache.remove(&evict);
+                                crate::telemetry::set_word_cache_pages(
+                                    reader.page_words_cache.len(),
+                                );
                             } else {
                                 break;
                             }
@@ -4864,6 +5030,7 @@ impl IrisApp {
         for image in reader.page_cache.pending_gpu_drops.drain(..) {
             let _ = window.drop_image(image);
         }
+        reader.page_cache.sync_telemetry();
         trim_allocator_heap();
     }
 
@@ -4880,6 +5047,7 @@ impl IrisApp {
         });
         self.page_queue.clear();
         self.page_jobs.clear();
+        self.pdf_scheduler.clear();
         trim_allocator_heap();
     }
 
@@ -5534,6 +5702,17 @@ impl IrisApp {
         if let Some(reader) = self.reader.as_mut() {
             reader.page_cache.set_two_page(mode.two_page());
         }
+        let uses_pdfium = self.reader.as_ref().is_some_and(|r| {
+            matches!(
+                &r.doc.content,
+                crate::doc::Content::Fixed(fixed)
+                    if fixed.kind == crate::doc::FixedKind::Pdf && fixed.pdf_session.is_some()
+            )
+        });
+        if uses_pdfium {
+            self.update_pdf_viewport(cx);
+            return;
+        }
         let continuous = self.is_continuous();
         let current = current_page.min(count.saturating_sub(1));
         let spread = spread_of_page(current, mode);
@@ -5782,6 +5961,7 @@ impl IrisApp {
                 let full_h = job.key.height_px.max(1);
                 let clip_tuple = job.key.clip.map(|c| (c.left, c.top, c.right, c.bottom));
 
+                let started = std::time::Instant::now();
                 let result = match job.kind {
                     crate::doc::FixedKind::Pdf => crate::doc::pdf::render_page_image(
                         &job.path,
@@ -5799,6 +5979,13 @@ impl IrisApp {
                     }
                     crate::doc::FixedKind::Slides => Ok(None),
                 };
+                if matches!(result, Ok(Some(_))) {
+                    if job.is_thumb {
+                        crate::telemetry::record_preview_render(started.elapsed());
+                    } else {
+                        crate::telemetry::record_page_render(started.elapsed());
+                    }
+                }
                 (job, result)
             });
             cx.spawn(async move |this, cx| {
@@ -6012,15 +6199,370 @@ impl IrisApp {
         }
         let spread_index = ((offset / step).floor() as usize).min(rows - 1);
         let page = spread_first_page(spread_index, fixed.page_count, mode).unwrap_or(0);
+        let pos_pages = offset / step;
+        let now = std::time::Instant::now();
+        if let Some((prev_t, prev_pos)) = reader.last_scroll_sample {
+            let dt = now.duration_since(prev_t).as_secs_f32();
+            let dp = pos_pages - prev_pos;
+            if dp.abs() > 0.001 {
+                reader.scroll_direction = if dp > 0.0 { 1 } else { -1 };
+            }
+            // Only sample over a meaningful interval (>= 50ms) so a single mouse wheel
+            // notch never looks like an ultra-fast scrollbar drag.
+            if dt >= 0.05 {
+                let inst_vel = (dp / dt).abs().min(100.0);
+                reader.scroll_velocity = reader.scroll_velocity * 0.4 + inst_vel * 0.6;
+                reader.last_scroll_sample = Some((now, pos_pages));
+            }
+        } else {
+            reader.last_scroll_sample = Some((now, pos_pages));
+        }
         let changed = reader.page != page;
+        let is_fast_scroll =
+            reader.scroll_velocity > crate::pdf_scheduler::FAST_SCROLL_VELOCITY_THRESHOLD;
         if changed {
             reader.page = page;
             reader.toc_hint = None;
             self.ensure_page_image(cx);
-            self.ensure_page_words(cx);
+            if !is_fast_scroll {
+                self.ensure_page_words(cx);
+            }
             self.sync_progress();
             cx.notify();
+        } else {
+            self.ensure_page_image(cx);
         }
+        self.schedule_pdf_scroll_settle(cx);
+    }
+
+    fn schedule_pdf_scroll_settle(&mut self, cx: &mut Context<Self>) {
+        self.pdf_velocity_reset_gen = self.pdf_velocity_reset_gen.wrapping_add(1);
+        let my_gen = self.pdf_velocity_reset_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            this.update(cx, |app, cx| {
+                if app.pdf_velocity_reset_gen != my_gen {
+                    return;
+                }
+                if let Some(reader) = app.reader.as_mut() {
+                    reader.scroll_velocity = 0.0;
+                    reader.last_scroll_sample = None;
+                }
+                app.update_pdf_viewport(cx);
+                app.ensure_page_words(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_pdf_viewport(&mut self, cx: &mut Context<Self>) {
+        let continuous = self.is_continuous();
+        let vp_state = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let crate::doc::Content::Fixed(fixed) = &reader.doc.content else {
+                return;
+            };
+            if fixed.kind != crate::doc::FixedKind::Pdf {
+                return;
+            }
+            let Some(session) = fixed.pdf_session.clone() else {
+                return;
+            };
+            let count = fixed.page_count;
+            if count == 0 {
+                return;
+            }
+            let mode = if reader.presentation {
+                SpreadMode::Single
+            } else {
+                reader.spread
+            };
+            let sf = reader.scale_factor.clamp(1.0, 4.0);
+            let viewport = reader.viewport_size;
+            let (width_px, height_px) = Self::page_render_dimensions(
+                fixed,
+                reader.zoom,
+                sf,
+                viewport,
+                continuous && !reader.presentation,
+                reader.presentation,
+                mode,
+            );
+            let (_, _, display_w, display_h) =
+                Self::page_layout(fixed, reader.zoom, sf, viewport, reader.presentation, mode);
+            let phys_w = (display_w * sf).round().max(1.0) as u32;
+            let lcd_text = width_px == phys_w && sf.fract() == 0.0;
+
+            let (pad_y, gap_y) = Self::continuous_spacing(sf);
+            let ui_scale = crate::ui::metrics::scale();
+            let scroll_h = (viewport.height.as_f32() - 110.0 * ui_scale).max(200.0);
+            let rows = spread_count(count, mode);
+            let current = reader.page.min(count.saturating_sub(1));
+            let current_row = spread_of_page(current, mode);
+
+            let (win_start, win_end) = if continuous && !reader.presentation {
+                Self::continuous_visible_window(current_row, rows, scroll_h, display_h, gap_y)
+            } else {
+                (current_row, (current_row + 1).min(rows))
+            };
+
+            let preview_size = |page: usize| -> (u32, u32) {
+                let aspect = fixed.page_aspect(page);
+                let w = crate::pdf_scheduler::PREVIEW_WIDTH_PX;
+                let h = ((w as f32) * aspect).round().clamp(1.0, 1024.0) as u32;
+                (w, h)
+            };
+
+            let make_sharp_target = |page: usize, allow_clip: bool| {
+                let clip = if allow_clip && !(continuous && !reader.presentation) {
+                    Self::compute_clip_rect(
+                        fixed,
+                        reader.zoom,
+                        sf,
+                        viewport,
+                        reader.page_scroll.offset(),
+                        width_px,
+                        height_px,
+                        false,
+                        reader.presentation,
+                        mode,
+                        page,
+                        count,
+                    )
+                } else {
+                    None
+                };
+                crate::pdf_scheduler::PageRenderTarget {
+                    key: PageKey {
+                        page,
+                        width_px,
+                        height_px,
+                        clip,
+                    },
+                    lcd_text,
+                }
+            };
+
+            let mut visible_sharp = Vec::new();
+            let mut visible_previews = Vec::new();
+            let mut protected_pages = HashSet::new();
+
+            let step = (display_h + gap_y).max(1.0);
+            let cont_scroll_y = (-reader.scroll.offset().y.as_f32()).max(0.0);
+
+            for row_idx in win_start..win_end {
+                let row_y = pad_y + row_idx as f32 * step;
+                let row_visible = if continuous && !reader.presentation {
+                    row_y + display_h >= cont_scroll_y - 40.0
+                        && row_y <= cont_scroll_y + scroll_h + 40.0
+                } else {
+                    row_idx == current_row
+                };
+                if !row_visible {
+                    continue;
+                }
+                let (l, r) = spread_pages(row_idx, count, mode);
+                for page in l.into_iter().chain(r) {
+                    if protected_pages.insert(page) {
+                        let target = make_sharp_target(page, true);
+                        let _ = reader.page_cache.l1.get(&target.key);
+                        let _ = reader.page_cache.l2_thumbs.get(&page);
+                        visible_sharp.push(target);
+                        let (pw, ph) = preview_size(page);
+                        visible_previews.push((page, pw, ph));
+                    }
+                }
+            }
+            if visible_sharp.is_empty() {
+                let (l, r) = spread_pages(current_row, count, mode);
+                for page in l.into_iter().chain(r) {
+                    if protected_pages.insert(page) {
+                        let target = make_sharp_target(page, true);
+                        let _ = reader.page_cache.l1.get(&target.key);
+                        let _ = reader.page_cache.l2_thumbs.get(&page);
+                        visible_sharp.push(target);
+                        let (pw, ph) = preview_size(page);
+                        visible_previews.push((page, pw, ph));
+                    }
+                }
+            }
+
+            let mut prefetch_forward_sharp = Vec::new();
+            let mut prefetch_backward_sharp = Vec::new();
+            let mut prefetch_previews = Vec::new();
+            let dir = if reader.scroll_direction < 0 { -1isize } else { 1isize };
+            let push_spread_sharp =
+                |target_row: isize,
+                 out: &mut Vec<crate::pdf_scheduler::PageRenderTarget>,
+                 previews: &mut Vec<(usize, u32, u32)>| {
+                    if target_row < 0 || target_row >= rows as isize {
+                        return;
+                    }
+                    let (l, r) = spread_pages(target_row as usize, count, mode);
+                    for page in l.into_iter().chain(r) {
+                        if protected_pages.contains(&page)
+                            || out.iter().any(|t| t.key.page == page)
+                        {
+                            continue;
+                        }
+                        out.push(make_sharp_target(page, false));
+                        let (pw, ph) = preview_size(page);
+                        previews.push((page, pw, ph));
+                    }
+                };
+            let est_unclipped_bytes = (width_px as u64)
+                .saturating_mul(height_px as u64)
+                .saturating_mul(4);
+            let allow_sharp_prefetch = width_px <= CLIP_THRESHOLD_PX as u32
+                && height_px <= CLIP_THRESHOLD_PX as u32
+                && est_unclipped_bytes <= MAX_PREFETCH_SHARP_BYTES;
+            let mut dummy_sharp = Vec::new();
+            push_spread_sharp(
+                current_row as isize + dir,
+                if allow_sharp_prefetch {
+                    &mut prefetch_forward_sharp
+                } else {
+                    &mut dummy_sharp
+                },
+                &mut prefetch_previews,
+            );
+            push_spread_sharp(
+                current_row as isize + dir * 2,
+                if allow_sharp_prefetch {
+                    &mut prefetch_forward_sharp
+                } else {
+                    &mut dummy_sharp
+                },
+                &mut prefetch_previews,
+            );
+            push_spread_sharp(
+                current_row as isize - dir,
+                if allow_sharp_prefetch {
+                    &mut prefetch_backward_sharp
+                } else {
+                    &mut dummy_sharp
+                },
+                &mut prefetch_previews,
+            );
+
+            reader.active_pdf_pages = protected_pages;
+            crate::pdf_scheduler::ViewportState {
+                book_id: reader.book_id,
+                session: Some(session),
+                visible_sharp,
+                visible_previews,
+                prefetch_forward_sharp,
+                prefetch_backward_sharp,
+                prefetch_previews,
+                scroll_velocity: reader.scroll_velocity,
+                scroll_direction: reader.scroll_direction,
+            }
+        };
+
+        self.pdf_scheduler.update_viewport(vp_state);
+        self.ensure_pdf_pump(cx);
+    }
+
+    fn ensure_pdf_pump(&mut self, cx: &mut Context<Self>) {
+        if self.pdf_pump_active {
+            return;
+        }
+        self.pdf_pump_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let events = app.pdf_scheduler.drain_events();
+                        let mut changed = false;
+                        for ev in events {
+                            match ev {
+                                crate::pdf_scheduler::RenderEvent::SharpReady {
+                                    book_id,
+                                    key,
+                                    image,
+                                } => {
+                                    let evicted = if let Some(reader) = app.reader.as_mut()
+                                        && reader.book_id == book_id
+                                    {
+                                        changed = true;
+                                        if reader.page == key.page {
+                                            reader.image_error = None;
+                                        }
+                                        reader.page_cache.insert_l1_protected(
+                                            key,
+                                            image,
+                                            &reader.active_pdf_pages,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    for k in evicted {
+                                        app.pdf_scheduler.mark_sharp_evicted(book_id, k);
+                                    }
+                                }
+                                crate::pdf_scheduler::RenderEvent::PreviewReady {
+                                    book_id,
+                                    page,
+                                    image,
+                                } => {
+                                    let evicted = if let Some(reader) = app.reader.as_mut()
+                                        && reader.book_id == book_id
+                                    {
+                                        changed = true;
+                                        reader.page_cache.insert_l2_protected(
+                                            page,
+                                            image,
+                                            &reader.active_pdf_pages,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    for p in evicted {
+                                        app.pdf_scheduler.mark_preview_evicted(book_id, p);
+                                    }
+                                }
+                                crate::pdf_scheduler::RenderEvent::SharpError {
+                                    book_id,
+                                    key,
+                                    error,
+                                } => {
+                                    if let Some(reader) = app.reader.as_mut()
+                                        && reader.book_id == book_id
+                                        && reader.page == key.page
+                                    {
+                                        reader.image_error = Some(error);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        let more = app.pdf_scheduler.has_pending_or_active();
+                        if !more {
+                            app.pdf_pump_active = false;
+                            if std::env::var_os("IRIS_MEM_LOG").is_some() {
+                                crate::telemetry::log_snapshot("pdf-idle");
+                            }
+                        }
+                        more
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(2))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_continuous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7449,6 +7991,7 @@ mod tests {
             kind: crate::doc::FixedKind::Pdf,
             page_count: 10,
             aspect: 1.414,
+            page_metrics: Vec::new(),
             slides: Vec::new(),
             source: None,
             pdf_session: None,
@@ -7607,6 +8150,7 @@ mod tests {
             kind: crate::doc::FixedKind::Pdf,
             page_count: 30,
             aspect: 1.414,
+            page_metrics: Vec::new(),
             source: None,
             pdf_session: None,
             slides: Vec::new(),
@@ -7708,6 +8252,7 @@ mod tests {
             kind: crate::doc::FixedKind::Slides,
             page_count: 2,
             aspect: 16.0 / 9.0,
+            page_metrics: Vec::new(),
             slides: vec![
                 crate::doc::Slide {
                     title: "First Slide".into(),
@@ -7855,6 +8400,37 @@ mod tests {
     }
 
     #[test]
+    fn l1_cache_protects_visible_pages_from_eviction() {
+        let mut cache = PageCache::new();
+        let make_page = |page: usize| {
+            let img = crate::doc::pdfium::bgra_bytes_to_render_image(
+                1000,
+                1400,
+                vec![0u8; 1000 * 1400 * 4],
+            )
+            .unwrap();
+            (
+                PageKey {
+                    page,
+                    width_px: 1000,
+                    height_px: 1400,
+                    clip: None,
+                },
+                img,
+            )
+        };
+        let (k0, i0) = make_page(0);
+        let protected: HashSet<usize> = [0].into_iter().collect();
+        cache.insert_l1_protected(k0, i0, &protected);
+        for p in 1..15usize {
+            let (k, i) = make_page(p);
+            cache.insert_l1_protected(k, i, &protected);
+        }
+        assert!(cache.l1.contains(&k0), "visible sharp page must stay resident");
+        assert!(cache.l1_bytes <= L1_PAGE_CACHE_MAX_BYTES);
+    }
+
+    #[test]
     fn page_cache_enforces_byte_budget_keeping_min_entries() {
         let mut cache = PageCache::new();
         // ~23 MB per 2400x2400 image -> 2 images = 46 MB > 40 MB budget,
@@ -7921,6 +8497,7 @@ mod tests {
             kind: crate::doc::FixedKind::Pdf,
             page_count: 6,
             aspect: 1.414,
+            page_metrics: Vec::new(),
             source: None,
             pdf_session: None,
             slides: Vec::new(),
@@ -7944,6 +8521,7 @@ mod tests {
             kind: crate::doc::FixedKind::Pdf,
             page_count: 8,
             aspect: 1.414,
+            page_metrics: Vec::new(),
             source: None,
             pdf_session: None,
             slides: Vec::new(),

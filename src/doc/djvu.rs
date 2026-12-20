@@ -99,6 +99,7 @@ pub fn load(path: &Path) -> Result<Document, String> {
             kind: FixedKind::Djvu,
             page_count,
             aspect,
+            page_metrics: Vec::new(),
             slides: Vec::new(),
             source: None,
             pdf_session: None,

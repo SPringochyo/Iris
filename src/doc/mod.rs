@@ -221,16 +221,30 @@ pub struct PageWord {
     pub paragraph: u32,
 }
 
+pub use pdfium::PageMetrics;
+
 #[derive(Clone, Debug)]
 pub struct FixedDoc {
     pub kind: FixedKind,
     pub page_count: usize,
     pub aspect: f32,
+    pub page_metrics: Vec<PageMetrics>,
     pub slides: Vec<Slide>,
     /// PDF backing this fixed document. `None` means the book's original path.
     pub source: Option<PathBuf>,
     /// Open memory-mapped PDFium session for zero-copy in-memory rendering.
     pub pdf_session: Option<std::sync::Arc<pdfium::PdfSession>>,
+}
+
+impl FixedDoc {
+    #[allow(dead_code)]
+    pub fn page_aspect(&self, page: usize) -> f32 {
+        self.page_metrics
+            .get(page)
+            .map(|m| m.aspect())
+            .unwrap_or(self.aspect)
+            .max(0.1)
+    }
 }
 
 /// Extracts selectable word boxes for one fixed-document page.

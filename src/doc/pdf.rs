@@ -169,7 +169,11 @@ pub fn load(path: &Path) -> Result<Document, String> {
         content: Content::Fixed(FixedDoc {
             kind: FixedKind::Pdf,
             page_count: info.pages,
-            aspect: info.aspect,
+            aspect: pdf_session.as_ref().map_or(info.aspect, |s| s.aspect()),
+            page_metrics: pdf_session
+                .as_ref()
+                .map(|s| s.page_metrics().to_vec())
+                .unwrap_or_default(),
             slides: Vec::new(),
             source: None,
             pdf_session,
@@ -202,8 +206,8 @@ pub fn render_page_image(
     let dpi = ((full_w as f32 / 8.27) * 1.0)
         .round()
         .clamp(MIN_RENDER_DPI as f32, MAX_RENDER_DPI as f32) as u32;
-    let png_path = render_page(path, page, dpi)?;
-    let rgba = image::open(&png_path)
+    let png_bytes = render_page_png_bytes(path, page, dpi)?;
+    let rgba = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
         .map_err(|err| format!("Не удалось декодировать страницу PDF: {err}"))?
         .into_rgba8();
     let (w, h) = rgba.dimensions();
@@ -566,31 +570,10 @@ fn parse_tsv_words(tsv: &str) -> Vec<PageWord> {
     words
 }
 
-pub fn page_cache_path(path: &Path, page: usize, dpi: u32) -> PathBuf {
-    data_root()
-        .join("cache/pages")
-        .join(format!("{:016x}", stable_id(path)))
-        .join(format!("pdf-{:05}-{dpi}.png", page + 1))
-}
-
 pub fn cover_cache_path(path: &Path) -> PathBuf {
     data_root()
         .join("cache/covers")
         .join(format!("pdf-{:016x}.png", stable_id(path)))
-}
-
-pub fn render_page(path: &Path, page: usize, dpi: u32) -> Result<PathBuf, String> {
-    let dpi = dpi.clamp(MIN_RENDER_DPI, MAX_RENDER_DPI);
-    let out = page_cache_path(path, page, dpi);
-    if out.exists() {
-        return Ok(out);
-    }
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Не удалось создать кэш страниц: {err}"))?;
-    }
-    render_to(path, page, dpi, &out)?;
-    Ok(out)
 }
 
 pub fn render_cover(path: &Path) -> Result<PathBuf, String> {
@@ -676,78 +659,43 @@ fn render_scaled_to(path: &Path, page: usize, max_dim: u32, out: &Path) -> Resul
     Ok(())
 }
 
-fn render_to(path: &Path, page: usize, dpi: u32, out: &Path) -> Result<(), String> {
-    let parent = out
-        .parent()
-        .ok_or_else(|| "Неверный путь кэша".to_string())?;
-    let prefix = parent.join(format!(
-        ".iris-render-{}-{}-{}",
-        page + 1,
-        dpi,
-        super::temp_suffix()
-    ));
-    let mut cmd = Command::new("pdftoppm");
-    cmd.args([
-        "-f",
-        &(page + 1).to_string(),
-        "-l",
-        &(page + 1).to_string(),
-        "-r",
-        &dpi.to_string(),
-        "-png",
-        "-singlefile",
-    ])
-    .arg(path)
-    .arg(&prefix)
-    .env("LC_ALL", "C");
-    let output = run_command_output(cmd)
-        .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Не удалось отрисовать страницу PDF: {}",
-            err.trim()
-        ));
-    }
-    let produced = prefix.with_extension("png");
-    let result = (|| -> Result<(), String> {
-        if let Ok((width, height)) = image::image_dimensions(&produced)
-            && (width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM)
-        {
-            let _ = fs::remove_file(&produced);
-            let mut scaled_cmd = Command::new("pdftoppm");
-            scaled_cmd
-                .args([
-                    "-f",
-                    &(page + 1).to_string(),
-                    "-l",
-                    &(page + 1).to_string(),
-                    "-scale-to",
-                    &MAX_TEXTURE_DIM.to_string(),
-                    "-png",
-                    "-singlefile",
-                ])
-                .arg(path)
-                .arg(&prefix)
-                .env("LC_ALL", "C");
-            let scaled = run_command_output(scaled_cmd)
-                .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
-            if !scaled.status.success() {
-                let err = String::from_utf8_lossy(&scaled.stderr);
-                return Err(format!(
-                    "Не удалось отрисовать страницу PDF: {}",
-                    err.trim()
-                ));
-            }
+fn render_page_png_bytes(path: &Path, page: usize, dpi: u32) -> Result<Vec<u8>, String> {
+    let run_pdftoppm = |extra_args: &[&str], val: &str| -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-f",
+            &(page + 1).to_string(),
+            "-l",
+            &(page + 1).to_string(),
+        ])
+        .args(extra_args)
+        .args([val, "-png", "-singlefile"])
+        .arg(path)
+        .env("LC_ALL", "C");
+        let output = run_command_output(cmd)
+            .map_err(|err| format!("Не найден pdftoppm (пакет poppler): {err}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Не удалось отрисовать страницу PDF: {}",
+                err.trim()
+            ));
         }
-        fs::rename(&produced, out)
-            .map_err(|err| format!("Не удалось сохранить страницу PDF: {err}"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&produced);
+        Ok(output.stdout)
+    };
+
+    let png_bytes = run_pdftoppm(&["-r"], &dpi.to_string())?;
+    let dims = image::ImageReader::with_format(
+        std::io::Cursor::new(&png_bytes),
+        image::ImageFormat::Png,
+    )
+    .into_dimensions();
+    if let Ok((width, height)) = dims
+        && (width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM)
+    {
+        return run_pdftoppm(&["-scale-to"], &MAX_TEXTURE_DIM.to_string());
     }
-    result
+    Ok(png_bytes)
 }
 
 #[cfg(test)]
