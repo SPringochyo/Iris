@@ -110,37 +110,6 @@ const SESSION_REOPEN_MIN_PAGES: usize = 40;
 
 static ACTIVE_PDFIUM_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-const POOL_TILE_BYTES: usize = 256 * 256 * 4;
-const MAX_POOLED_TILE_BUFFERS: usize = 8;
-
-static TILE_BUFFER_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
-
-fn take_render_buffer(byte_len: usize) -> Vec<u8> {
-    if byte_len <= POOL_TILE_BYTES
-        && let Some(pool) = TILE_BUFFER_POOL.get()
-        && let Ok(mut bufs) = pool.lock()
-        && let Some(mut buf) = bufs.pop()
-    {
-        if buf.len() != byte_len {
-            buf.resize(byte_len, 0);
-        }
-        return buf;
-    }
-    vec![0u8; byte_len]
-}
-
-fn return_render_buffer(mut buf: Vec<u8>) {
-    if buf.capacity() >= POOL_TILE_BYTES && buf.capacity() <= POOL_TILE_BYTES * 2 {
-        buf.clear();
-        let pool = TILE_BUFFER_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_TILE_BUFFERS)));
-        if let Ok(mut bufs) = pool.lock()
-            && bufs.len() < MAX_POOLED_TILE_BUFFERS
-        {
-            bufs.push(buf);
-        }
-    }
-}
-
 struct PdfiumApi {
     _lib: Library,
     init_library: unsafe extern "C" fn(),
@@ -803,6 +772,13 @@ impl PdfSession {
         lcd_text: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Arc<RenderImage>>, String> {
+        if page_index >= self.page_count {
+            return Err(format!(
+                "Номер страницы {} вне диапазона ({})",
+                page_index + 1,
+                self.page_count
+            ));
+        }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             crate::telemetry::record_cancelled();
             return Ok(None);
@@ -832,7 +808,7 @@ impl PdfSession {
             clip_rect.is_some(),
             byte_len,
         );
-        let mut bgra = take_render_buffer(byte_len);
+        let mut bgra = vec![0u8; byte_len];
         let flags = if lcd_text {
             FPDF_ANNOT | FPDF_LCD_TEXT
         } else {
@@ -840,13 +816,13 @@ impl PdfSession {
         };
 
         let mut cancelled = false;
+        let mut did_reopen = false;
         {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| "PDF session lock poisoned".to_string())?;
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return_render_buffer(bgra);
                 crate::telemetry::record_cancelled();
                 return Ok(None);
             }
@@ -955,7 +931,7 @@ impl PdfSession {
                     inner.doc = reopened;
                     unsafe { (api.close_document)(old) };
                     inner.trim_mmap_rss();
-                    crate::app::trim_allocator_heap();
+                    did_reopen = true;
                     crate::telemetry::record_session_reopen();
                 }
             } else if inner.pages_since_trim.len() >= PAGES_PER_MMAP_TRIM {
@@ -964,8 +940,10 @@ impl PdfSession {
             }
         }
 
+        if did_reopen {
+            crate::app::trim_allocator_heap();
+        }
         if cancelled {
-            return_render_buffer(bgra);
             crate::telemetry::record_cancelled();
             return Ok(None);
         }
@@ -1265,48 +1243,53 @@ impl PdfSession {
         else {
             return pages;
         };
-        let Ok(inner) = self.inner.lock() else {
-            return pages;
-        };
-        let Ok(_guard) = PDFIUM_LOCK.lock() else {
-            return pages;
-        };
-        for (page_index, slot) in pages.iter_mut().enumerate() {
-            let page = unsafe { (api.load_page)(inner.doc, page_index as c_int) };
-            if page.is_null() {
-                continue;
-            }
-            let text_page = unsafe { text_load_page(page) };
-            if !text_page.is_null() {
-                let count = unsafe { text_count_chars(text_page) };
-                if count > 0 {
-                    let mut buf = String::with_capacity(count as usize);
-                    let mut prev_cr = false;
-                    for i in 0..count {
-                        let code = unsafe { text_get_unicode(text_page, i) };
-                        let Some(ch) = char::from_u32(code) else {
-                            continue;
-                        };
-                        if ch == '\r' {
-                            buf.push('\n');
-                            prev_cr = true;
-                            continue;
-                        }
-                        if ch == '\n' && prev_cr {
-                            prev_cr = false;
-                            continue;
-                        }
-                        prev_cr = false;
-                        if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
-                            continue;
-                        }
-                        buf.push(ch);
-                    }
-                    *slot = buf.trim().to_string();
+        const BATCH_PAGES: usize = 4;
+        for batch_start in (0..pages.len()).step_by(BATCH_PAGES) {
+            let batch_end = (batch_start + BATCH_PAGES).min(pages.len());
+            let Ok(inner) = self.inner.lock() else {
+                return pages;
+            };
+            let Ok(_guard) = PDFIUM_LOCK.lock() else {
+                return pages;
+            };
+            for (offset, slot) in pages[batch_start..batch_end].iter_mut().enumerate() {
+                let page_index = batch_start + offset;
+                let page = unsafe { (api.load_page)(inner.doc, page_index as c_int) };
+                if page.is_null() {
+                    continue;
                 }
-                unsafe { text_close_page(text_page) };
+                let text_page = unsafe { text_load_page(page) };
+                if !text_page.is_null() {
+                    let count = unsafe { text_count_chars(text_page) };
+                    if count > 0 {
+                        let mut buf = String::with_capacity(count as usize);
+                        let mut prev_cr = false;
+                        for i in 0..count {
+                            let code = unsafe { text_get_unicode(text_page, i) };
+                            let Some(ch) = char::from_u32(code) else {
+                                continue;
+                            };
+                            if ch == '\r' {
+                                buf.push('\n');
+                                prev_cr = true;
+                                continue;
+                            }
+                            if ch == '\n' && prev_cr {
+                                prev_cr = false;
+                                continue;
+                            }
+                            prev_cr = false;
+                            if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
+                                continue;
+                            }
+                            buf.push(ch);
+                        }
+                        *slot = buf.trim().to_string();
+                    }
+                    unsafe { text_close_page(text_page) };
+                }
+                unsafe { (api.close_page)(page) };
             }
-            unsafe { (api.close_page)(page) };
         }
         pages
     }

@@ -426,60 +426,7 @@ impl PageCache {
     }
 
     pub fn insert_l1(&mut self, key: PageKey, image: Arc<gpui::RenderImage>) {
-        let same_ptr = self
-            .l1
-            .peek(&key)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &image));
-        if same_ptr {
-            self.l1.promote(&key);
-            return;
-        }
-        // Reclaim obsolete zoom widths for this same page before pushing so neighbors are not evicted.
-        let obsolete: Vec<PageKey> = self
-            .l1
-            .iter()
-            .filter(|(k, _)| {
-                k.page == key.page
-                    && (k.width_px != key.width_px || k.height_px != key.height_px)
-                    && (key.clip.is_none() || k.clip.is_some())
-            })
-            .map(|(k, _)| *k)
-            .collect();
-        for old_key in obsolete {
-            if let Some(evicted) = self.l1.pop(&old_key) {
-                self.l1_bytes = self
-                    .l1_bytes
-                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
-                self.pending_gpu_drops.push(evicted);
-            }
-        }
-        let new_bytes = crate::ui::render_image_bytes(&image);
-        if let Some(replaced) = self.l1.pop(&key) {
-            self.l1_bytes = self
-                .l1_bytes
-                .saturating_sub(crate::ui::render_image_bytes(&replaced));
-            self.pending_gpu_drops.push(replaced);
-        }
-        while self.l1.len() >= L1_PAGE_CACHE_MIN_ENTRIES
-            && self.l1_bytes + new_bytes > self.l1_max_bytes
-        {
-            if let Some((_, evicted)) = self.l1.pop_lru() {
-                self.l1_bytes = self
-                    .l1_bytes
-                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
-                self.pending_gpu_drops.push(evicted);
-            } else {
-                break;
-            }
-        }
-        if let Some((_, evicted)) = self.l1.push(key, image) {
-            self.l1_bytes = self
-                .l1_bytes
-                .saturating_sub(crate::ui::render_image_bytes(&evicted));
-            self.pending_gpu_drops.push(evicted);
-        }
-        self.l1_bytes += new_bytes;
-        self.sync_telemetry();
+        let _ = self.insert_l1_protected(key, image, &HashSet::new());
     }
 
     /// Two-page spreads cache visible rows (two pages per row) within a larger
@@ -523,39 +470,7 @@ impl PageCache {
     }
 
     pub fn insert_l2(&mut self, page: usize, thumb: Arc<gpui::RenderImage>) {
-        let same_ptr = self
-            .l2_thumbs
-            .peek(&page)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &thumb));
-        if same_ptr {
-            self.l2_thumbs.promote(&page);
-            return;
-        }
-        let new_bytes = crate::ui::render_image_bytes(&thumb);
-        if let Some(replaced) = self.l2_thumbs.pop(&page) {
-            self.l2_bytes = self
-                .l2_bytes
-                .saturating_sub(crate::ui::render_image_bytes(&replaced));
-            self.pending_gpu_drops.push(replaced);
-        }
-        while !self.l2_thumbs.is_empty() && self.l2_bytes + new_bytes > L2_THUMB_CACHE_MAX_BYTES {
-            if let Some((_, evicted)) = self.l2_thumbs.pop_lru() {
-                self.l2_bytes = self
-                    .l2_bytes
-                    .saturating_sub(crate::ui::render_image_bytes(&evicted));
-                self.pending_gpu_drops.push(evicted);
-            } else {
-                break;
-            }
-        }
-        if let Some((_, evicted)) = self.l2_thumbs.push(page, thumb) {
-            self.l2_bytes = self
-                .l2_bytes
-                .saturating_sub(crate::ui::render_image_bytes(&evicted));
-            self.pending_gpu_drops.push(evicted);
-        }
-        self.l2_bytes += new_bytes;
-        self.sync_telemetry();
+        let _ = self.insert_l2_protected(page, thumb, &HashSet::new());
     }
 
     /// Resolves the sharpest available image for painting without disk syscalls.
@@ -5031,7 +4946,6 @@ impl IrisApp {
             let _ = window.drop_image(image);
         }
         reader.page_cache.sync_telemetry();
-        trim_allocator_heap();
     }
 
     pub(crate) fn clear_reader_gpu_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6547,6 +6461,7 @@ impl IrisApp {
                         let more = app.pdf_scheduler.has_pending_or_active();
                         if !more {
                             app.pdf_pump_active = false;
+                            trim_allocator_heap();
                             if std::env::var_os("IRIS_MEM_LOG").is_some() {
                                 crate::telemetry::log_snapshot("pdf-idle");
                             }

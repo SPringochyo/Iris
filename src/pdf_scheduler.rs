@@ -8,10 +8,10 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
@@ -20,6 +20,8 @@ use crate::doc::pdfium::PdfSession;
 
 /// Width in device pixels for fallback previews during extreme-speed scrollbar dragging.
 pub(crate) const PREVIEW_WIDTH_PX: u32 = 360;
+const EVENT_QUEUE_CAPACITY: usize = 16;
+const MAX_FAILED_ENTRIES: usize = 256;
 
 /// Scroll velocity (pages/sec) above which sharp page renders pause in favor of
 /// fast previews until scrolling slows down. Set high so normal wheel scrolling
@@ -108,7 +110,7 @@ pub(crate) struct PdfScheduler {
 
 impl PdfScheduler {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let shared = Arc::new((
             Mutex::new(SchedulerShared {
                 viewport: ViewportState::default(),
@@ -399,10 +401,32 @@ fn pick_next_task(state: &SchedulerShared) -> Option<SelectedTask> {
     None
 }
 
+fn send_event_bounded(
+    tx: &SyncSender<RenderEvent>,
+    lock: &Mutex<SchedulerShared>,
+    mut event: RenderEvent,
+) -> bool {
+    loop {
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                if let Ok(state) = lock.lock()
+                    && state.shutdown
+                {
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 fn worker_loop(
     shared: Arc<(Mutex<SchedulerShared>, Condvar)>,
     cancel: Arc<AtomicBool>,
-    tx: Sender<RenderEvent>,
+    tx: SyncSender<RenderEvent>,
 ) {
     let (lock, cv) = &*shared;
     loop {
@@ -481,37 +505,51 @@ fn worker_loop(
                     target.lcd_text,
                     Some(&cancel),
                 );
-                let mut completed_ok = false;
-                let mut failed = false;
-                match res {
+                let event = match res {
                     Ok(Some(image)) => {
                         crate::telemetry::record_page_render(started.elapsed());
-                        completed_ok = true;
-                        let _ = tx.send(RenderEvent::SharpReady {
-                            book_id,
-                            key: target.key,
-                            image,
-                        });
+                        Some((
+                            true,
+                            Some(RenderEvent::SharpReady {
+                                book_id,
+                                key: target.key,
+                                image,
+                            }),
+                        ))
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failed = true;
-                        let _ = tx.send(RenderEvent::SharpError {
+                    Ok(None) => None,
+                    Err(error) => Some((
+                        false,
+                        Some(RenderEvent::SharpError {
                             book_id,
                             key: target.key,
                             error,
-                        });
-                    }
-                }
+                        }),
+                    )),
+                };
+                // Mark ready/failed BEFORE sending so a fast eviction on the UI thread
+                // can never race ahead of `ready_sharp.insert`.
+                let mut send_ev = None;
                 if let Ok(mut state) = lock.lock() {
                     state.active = None;
-                    if state.active_book_id == book_id {
+                    if let Some((completed_ok, ev)) = event
+                        && state.active_book_id == book_id
+                    {
                         if completed_ok {
                             state.ready_sharp.insert((book_id, target.key));
-                        } else if failed {
+                        } else {
+                            if state.failed_sharp.len() >= MAX_FAILED_ENTRIES {
+                                state.failed_sharp.clear();
+                            }
                             state.failed_sharp.insert((book_id, target.key));
                         }
+                        send_ev = ev;
                     }
+                }
+                if let Some(ev) = send_ev
+                    && !send_event_bounded(&tx, lock, ev)
+                {
+                    return;
                 }
             }
             SelectedTask::Preview {
@@ -530,32 +568,42 @@ fn worker_loop(
                     false,
                     Some(&cancel),
                 );
-                let mut completed_ok = false;
-                let mut failed = false;
-                match res {
+                let event = match res {
                     Ok(Some(image)) => {
                         crate::telemetry::record_preview_render(started.elapsed());
-                        completed_ok = true;
-                        let _ = tx.send(RenderEvent::PreviewReady {
-                            book_id,
-                            page,
-                            image,
-                        });
+                        Some((
+                            true,
+                            Some(RenderEvent::PreviewReady {
+                                book_id,
+                                page,
+                                image,
+                            }),
+                        ))
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        failed = true;
-                    }
-                }
+                    Ok(None) => None,
+                    Err(_) => Some((false, None)),
+                };
+                let mut send_ev = None;
                 if let Ok(mut state) = lock.lock() {
                     state.active = None;
-                    if state.active_book_id == book_id {
+                    if let Some((completed_ok, ev)) = event
+                        && state.active_book_id == book_id
+                    {
                         if completed_ok {
                             state.ready_previews.insert((book_id, page));
-                        } else if failed {
+                        } else {
+                            if state.failed_previews.len() >= MAX_FAILED_ENTRIES {
+                                state.failed_previews.clear();
+                            }
                             state.failed_previews.insert((book_id, page));
                         }
+                        send_ev = ev;
                     }
+                }
+                if let Some(ev) = send_ev
+                    && !send_event_bounded(&tx, lock, ev)
+                {
+                    return;
                 }
             }
         }

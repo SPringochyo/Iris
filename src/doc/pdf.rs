@@ -131,28 +131,26 @@ fn parse_page_size(value: &str) -> Option<(f32, f32)> {
 }
 
 pub fn load(path: &Path) -> Result<Document, String> {
-    let (info, pdf_session, toc) = match probe_poppler(path) {
-        Ok(info) => {
-            let session = super::pdfium::PdfSession::open(path).ok();
-            let mut toc = extract_outline(path, info.pages);
-            if toc.is_empty()
-                && let Some(session) = session.as_ref()
-            {
-                toc = session.extract_outline();
-            }
-            (info, session, toc)
-        }
-        Err(probe_err) => {
-            let session = super::pdfium::PdfSession::open(path).map_err(|_| probe_err)?;
+    let (info, pdf_session, toc) = match super::pdfium::PdfSession::open(path) {
+        Ok(session) => {
             let (title, author) = session.metadata();
+            let pages = session.page_count();
             let info = PdfProbe {
                 title,
                 author,
-                pages: session.page_count(),
+                pages,
                 aspect: session.aspect(),
             };
-            let toc = session.extract_outline();
+            let mut toc = session.extract_outline();
+            if toc.is_empty() {
+                toc = extract_outline(path, pages);
+            }
             (info, Some(session), toc)
+        }
+        Err(pdfium_err) => {
+            let info = probe_poppler(path).map_err(|_| pdfium_err)?;
+            let toc = extract_outline(path, info.pages);
+            (info, None, toc)
         }
     };
     let search_text = Vec::new();
@@ -427,27 +425,24 @@ pub fn extract_text_pages_with_session(
     page_count: usize,
     session: Option<&Arc<super::pdfium::PdfSession>>,
 ) -> Vec<String> {
-    let mut cmd = Command::new("pdftotext");
-    cmd.args(["-layout", "-enc", "UTF-8"])
-        .arg(path)
-        .arg("-")
-        .env("LC_ALL", "C");
-    let output = run_command_output(cmd);
-    let mut pages = match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            text.split('\u{000c}')
-                .map(|page| page.trim().to_string())
-                .collect::<Vec<_>>()
-        }
-        _ => {
-            if let Some(session) = session {
-                session.extract_text_pages()
-            } else if let Ok(session) = super::pdfium::PdfSession::open(path) {
-                session.extract_text_pages()
-            } else {
-                Vec::new()
+    let mut pages = if let Some(session) = session {
+        session.extract_text_pages()
+    } else {
+        let mut cmd = Command::new("pdftotext");
+        cmd.args(["-layout", "-enc", "UTF-8"])
+            .arg(path)
+            .arg("-")
+            .env("LC_ALL", "C");
+        match run_command_output(cmd) {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                text.split('\u{000c}')
+                    .map(|page| page.trim().to_string())
+                    .collect::<Vec<_>>()
             }
+            _ => super::pdfium::PdfSession::open(path)
+                .map(|s| s.extract_text_pages())
+                .unwrap_or_default(),
         }
     };
     if pages.len() > page_count {
@@ -466,6 +461,11 @@ pub fn page_words_with_session(
     session: Option<&Arc<super::pdfium::PdfSession>>,
     page: usize,
 ) -> Result<Vec<PageWord>, String> {
+    if let Some(session) = session
+        && let Ok(words) = session.page_words(page)
+    {
+        return Ok(words);
+    }
     let mut cmd = Command::new("pdftotext");
     cmd.args([
         "-tsv",
@@ -484,18 +484,10 @@ pub fn page_words_with_session(
             Ok(parse_tsv_words(&String::from_utf8_lossy(&output.stdout)))
         }
         Ok(output) => {
-            if let Some(session) = session
-                && let Ok(words) = session.page_words(page)
-            {
-                return Ok(words);
-            }
             let err = String::from_utf8_lossy(&output.stderr);
             Err(format!("Не удалось извлечь слова PDF: {}", err.trim()))
         }
         Err(err) => {
-            if let Some(session) = session {
-                return session.page_words(page);
-            }
             if let Ok(opened) = super::pdfium::PdfSession::open(path) {
                 return opened.page_words(page);
             }
